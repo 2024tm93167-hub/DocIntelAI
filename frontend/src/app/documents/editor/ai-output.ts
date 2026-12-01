@@ -1,8 +1,9 @@
 /** Converts AI-generated Markdown-ish output into TipTap JSON and safe HTML.
  *
  * Providers are instructed to reply with simple Markdown: `#`-`######` headings,
- * `-`/`*`/`+` bullets, `1.` numbered lists, `>` quotes, `---` rules and inline
- * `**bold**`, `*italic*`, `` `code` ``, `~~strike~~` and `[text](url)` links.
+ * `-`/`*`/`+` bullets, `1.` numbered lists, `>` quotes, `---` rules, GFM pipe
+ * tables, and inline `**bold**`, `*italic*`, `` `code` ``, `~~strike~~` and
+ * `[text](url)` links.
  * This module parses that subset so accepted AI output lands in the document as
  * real headings and lists instead of flat paragraphs. It is intentionally
  * self-contained (no DOM or editor dependencies) so it is trivially testable.
@@ -31,6 +32,15 @@ interface ListItem {
   children: ListItem[];
 }
 
+type AiAlign = 'left' | 'center' | 'right';
+
+interface TableBlock {
+  kind: 'table';
+  header: string[];
+  aligns: (AiAlign | null)[];
+  rows: string[][];
+}
+
 interface RawListLine {
   indent: number;
   ordered: boolean;
@@ -41,6 +51,7 @@ const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/;
 const RULE_RE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
 const QUOTE_RE = /^\s*>\s?(.*)$/;
 const LIST_RE = /^(\s*)([-*+]|\d{1,3}[.)])\s+(.+)$/;
+const TABLE_DELIM_CELL_RE = /^:?-+:?$/;
 const INLINE_RE =
   /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*]+)\*\*|__([^_]+)__|\*([^*\n]+)\*|_([^_\n]+)_|`([^`]+)`|~~([^~]+)~~/g;
 
@@ -182,12 +193,120 @@ function listItemsToHtml(items: ListItem[]): string {
   return html;
 }
 
+/** Splits a GFM table row on unescaped pipes; returns null when the line has
+ * no pipe at all (so plain paragraphs are never mistaken for tables). */
+function splitTableRow(line: string): string[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|')) return null;
+  let body = trimmed;
+  if (body.startsWith('|')) body = body.slice(1);
+  if (body.endsWith('|')) body = body.slice(0, -1);
+  const cells: string[] = [];
+  let current = '';
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch === '\\' && body[i + 1] === '|') {
+      current += '|';
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function isTableDelimiterRow(line: string): boolean {
+  const cells = splitTableRow(line);
+  return !!cells && cells.length > 0 && cells.every((c) => TABLE_DELIM_CELL_RE.test(c));
+}
+
+function delimiterAlign(cell: string): AiAlign | null {
+  const left = cell.trim().startsWith(':');
+  const right = cell.trim().endsWith(':');
+  if (left && right) return 'center';
+  if (left) return 'left';
+  if (right) return 'right';
+  return null;
+}
+
+/** Collects a GFM table starting at `start` (header row); the delimiter row
+ * must have the same cell count as the header, per the GFM spec. */
+function collectTable(lines: string[], start: number): { table: TableBlock; end: number } | null {
+  const header = splitTableRow(lines[start]);
+  const delimLine = lines[start + 1];
+  if (!header || header.length === 0 || delimLine === undefined || !isTableDelimiterRow(delimLine)) {
+    return null;
+  }
+  const delimCells = splitTableRow(delimLine) ?? [];
+  if (delimCells.length !== header.length) return null;
+  const rows: string[][] = [];
+  let i = start + 2;
+  while (i < lines.length && lines[i].trim()) {
+    const cells = splitTableRow(lines[i]);
+    if (!cells) break;
+    rows.push(cells);
+    i += 1;
+  }
+  return {
+    table: {
+      kind: 'table',
+      header,
+      aligns: delimCells.map(delimiterAlign),
+      rows,
+    },
+    end: i,
+  };
+}
+
+function tableCellNode(text: string, align: AiAlign | null, header: boolean): AiBlockNode {
+  const paragraph: AiBlockNode = { type: 'paragraph', content: parseInline(text) };
+  if (align) paragraph.attrs = { textAlign: align };
+  return { type: header ? 'tableHeader' : 'tableCell', content: [paragraph] };
+}
+
+function tableToNodes(block: TableBlock): AiBlockNode {
+  const cols = Math.max(1, block.header.length);
+  const pad = (cells: string[]) => Array.from({ length: cols }, (_, i) => cells[i] ?? '');
+  const headerRow: AiBlockNode = {
+    type: 'tableRow',
+    content: pad(block.header).map((c, i) => tableCellNode(c, block.aligns[i] ?? null, true)),
+  };
+  const bodyRows = block.rows.map((row) => ({
+    type: 'tableRow',
+    content: pad(row).map((c, i) => tableCellNode(c, block.aligns[i] ?? null, false)),
+  }));
+  return { type: 'table', content: [headerRow, ...bodyRows] };
+}
+
+function tableToHtml(block: TableBlock): string {
+  const cols = Math.max(1, block.header.length);
+  const pad = (cells: string[]) => Array.from({ length: cols }, (_, i) => cells[i] ?? '');
+  const attr = (i: number) => {
+    const align = block.aligns[i];
+    return align ? ` style="text-align:${align}"` : '';
+  };
+  const headerCells = pad(block.header)
+    .map((c, i) => `<th${attr(i)}>${inlineToHtml(c)}</th>`)
+    .join('');
+  const bodyRows = block.rows
+    .map((row) => `<tr>${pad(row).map((c, i) => `<td${attr(i)}>${inlineToHtml(c)}</td>`).join('')}</tr>`)
+    .join('');
+  return `<table><thead><tr>${headerCells}</tr></thead><tbody>${bodyRows}</tbody></table>`;
+}
+
 function* blocks(output: string): Generator<
   | { kind: 'heading'; level: number; text: string }
   | { kind: 'paragraph'; text: string }
   | { kind: 'quote'; text: string }
   | { kind: 'rule' }
   | { kind: 'list'; items: ListItem[] }
+  | TableBlock
 > {
   const lines = output.split(/\r?\n/);
   let para: string[] = [];
@@ -232,6 +351,13 @@ function* blocks(output: string): Generator<
       i = end;
       continue;
     }
+    const table = collectTable(lines, i);
+    if (table) {
+      yield* flush();
+      yield table.table;
+      i = table.end;
+      continue;
+    }
     para.push(line.trim());
     i += 1;
   }
@@ -260,6 +386,9 @@ export function aiOutputToNodes(output: string): AiBlockNode[] {
         break;
       case 'list':
         nodes.push(...listItemsToNodes(block.items));
+        break;
+      case 'table':
+        nodes.push(tableToNodes(block));
         break;
     }
   }
@@ -339,6 +468,18 @@ function blockToMarkdown(node: JsonNode, indent: string): string {
       return (node.content ?? []).map((li) => listItemToMarkdown(li, '- ', indent)).join('\n');
     case 'orderedList':
       return (node.content ?? []).map((li, i) => listItemToMarkdown(li, `${i + 1}. `, indent)).join('\n');
+    case 'table': {
+      const rows = (node.content ?? []).filter((r) => r.type === 'tableRow');
+      const cellText = (cell: JsonNode) =>
+        (cell.content ?? []).map((c) => inlineToMarkdown(c.content)).join(' ').replace(/\|/g, '\\|');
+      const line = (cells: JsonNode[] | undefined) =>
+        '| ' + (cells ?? []).map(cellText).join(' | ') + ' |';
+      const header = rows[0];
+      if (!header) return '';
+      const cols = header.content?.length ?? 0;
+      const delim = '| ' + Array.from({ length: cols }, () => '---').join(' | ') + ' |';
+      return [line(header.content), delim, ...rows.slice(1).map((r) => line(r.content))].join('\n');
+    }
     case 'codeBlock':
       return '```\n' + (node.content ?? []).map((n) => n.text ?? '').join('\n') + '\n```';
     default:
@@ -366,6 +507,9 @@ export function aiOutputToHtml(output: string): string {
         break;
       case 'list':
         parts.push(listItemsToHtml(block.items));
+        break;
+      case 'table':
+        parts.push(tableToHtml(block));
         break;
     }
   }

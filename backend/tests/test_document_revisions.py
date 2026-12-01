@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.models.document import DocumentModel
+from app.models.document import DocumentModel, PageNumbering
 from app.repositories.document_repository import DocumentRepository
 from app.utils.exceptions import ConflictError
 
@@ -128,6 +128,68 @@ def test_unchanged_save_does_not_advance_revision_or_create_history(stored_docum
     assert result.revision == 0
     transaction.update.assert_not_called()
     transaction.set.assert_not_called()
+
+
+def test_page_numbering_only_update_advances_revision(stored_document):
+    payload, _, transaction = stored_document
+    pn = PageNumbering(enabled=True, position="footer", alignment="right", format="roman", different_first_page=True)
+    result = DocumentRepository().update("doc", actor_id="owner", base_revision=0, page_numbering=pn)
+    assert result.revision == 1
+    assert result.page_numbering.enabled is True
+    assert result.page_numbering.position == "footer"
+    assert result.page_numbering.format == "roman"
+    assert result.page_numbering.different_first_page is True
+    assert payload["pageNumbering"]["different_first_page"] is True
+    transaction.update.assert_called_once()
+
+
+def test_unchanged_page_numbering_does_not_advance_revision(stored_document):
+    payload, _, transaction = stored_document
+    payload["pageNumbering"] = {
+        "enabled": True, "position": "header", "alignment": "center",
+        "format": "numeric", "different_first_page": False, "start_page": 1,
+    }
+    result = DocumentRepository().update(
+        "doc", actor_id="owner", base_revision=0,
+        page_numbering=PageNumbering(enabled=True),
+    )
+    assert result.revision == 0
+    transaction.update.assert_not_called()
+    transaction.set.assert_not_called()
+
+
+def test_page_numbering_start_page_persists(stored_document):
+    payload, _, _ = stored_document
+    result = DocumentRepository().update(
+        "doc", actor_id="owner", base_revision=0,
+        page_numbering=PageNumbering(enabled=True, start_page=3),
+    )
+    assert result.revision == 1
+    assert result.page_numbering.start_page == 3
+    assert payload["pageNumbering"]["start_page"] == 3
+
+
+def test_legacy_page_numbering_without_start_page_is_treated_as_page_one(stored_document):
+    payload, _, _ = stored_document
+    # Documents saved before start_page existed have no key in Firestore.
+    result = DocumentRepository().update(
+        "doc", actor_id="owner", base_revision=0, title="Renamed",
+    )
+    assert result.page_numbering.start_page == 1
+
+
+def test_page_numbering_combined_with_content_update(stored_document):
+    payload, _, _ = stored_document
+    content = {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Hi"}]}]}
+    result = DocumentRepository().update(
+        "doc", actor_id="owner", base_revision=0, content=content,
+        page_numbering=PageNumbering(enabled=True, format="dashed"),
+    )
+    assert result.revision == 1
+    assert result.page_numbering.enabled is True
+    assert result.page_numbering.format == "dashed"
+    assert payload["content"] == content
+    assert payload["pageNumbering"]["format"] == "dashed"
 
 
 def test_checkpoint_failure_prevents_document_update(stored_document):

@@ -54,7 +54,8 @@ export class DocumentWsService {
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private documentId: string | null = null;
-  private token: string | null = null;
+  private token: string | (() => Promise<string | null>) | null = null;
+  private connectGeneration = 0;
 
   readonly connected = signal(false);
   readonly presenceUsers = signal<PresenceUser[]>([]);
@@ -62,27 +63,46 @@ export class DocumentWsService {
   readonly lastVersion = signal<{ version_id: string; label: string | null; created_by: string } | null>(null);
   readonly remoteCursors = signal<Record<string, RemoteCursor>>({});
 
-  connect(documentId: string, token: string): void {
+  connect(documentId: string, token: string | (() => Promise<string | null>)): void {
     this.disconnect();
     this.documentId = documentId;
     this.token = token;
-    this.openSocket();
+    void this.openSocket();
   }
 
-  private openSocket(): void {
-    if (!this.documentId || !this.token) return;
-    const wsUrl = environment.apiBaseUrl.replace(/^http/, 'ws') + `/ws/documents/${this.documentId}?token=${this.token}`;
+  private async openSocket(): Promise<void> {
+    const documentId = this.documentId;
+    const tokenSource = this.token;
+    if (!documentId || !tokenSource) return;
+    const generation = ++this.connectGeneration;
+    // A provider is re-invoked on every (re)connect so an expired Firebase ID
+    // token is refreshed instead of looping on the server's 4003 close.
+    const token = typeof tokenSource === 'function' ? await tokenSource() : tokenSource;
+    if (generation !== this.connectGeneration || this.documentId !== documentId || !token) return;
+    // Keep the apiBaseUrl path prefix: dev hits uvicorn directly, production
+    // goes through nginx which proxies /api/* (with Upgrade headers) to FastAPI.
+    const baseUrl = environment.apiBaseUrl.replace(/^http/, 'ws').replace(/\/+$/, '');
+    const wsUrl = `${baseUrl}/ws/documents/${documentId}?token=${encodeURIComponent(token)}`;
+    console.debug('Opening WebSocket:', wsUrl);
     this.ws = new WebSocket(wsUrl);
 
-    this.ws.onopen = () => this.zone.run(() => this.connected.set(true));
+    this.ws.onopen = () => this.zone.run(() => {
+      console.debug('WebSocket connected');
+      this.connected.set(true);
+    });
     this.ws.onclose = () => this.zone.run(() => {
+      console.debug('WebSocket closed');
       this.connected.set(false);
       this.scheduleReconnect();
     });
     this.ws.onerror = () => this.zone.run(() => {
+      console.debug('WebSocket error');
       this.connected.set(false);
     });
-    this.ws.onmessage = (event) => this.zone.run(() => this.handleMessage(event.data));
+    this.ws.onmessage = (event) => this.zone.run(() => {
+      console.debug('WebSocket message:', event.data);
+      this.handleMessage(event.data);
+    });
   }
 
   private handleMessage(raw: string): void {
@@ -158,11 +178,12 @@ export class DocumentWsService {
   private scheduleReconnect(): void {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = setTimeout(() => {
-      if (this.documentId && this.token) this.openSocket();
+      void this.openSocket();
     }, 3000);
   }
 
   disconnect(): void {
+    this.connectGeneration++;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

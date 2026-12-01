@@ -9,6 +9,7 @@ import { RelativeTimePipe } from '../../core/pipes/relative-time.pipe';
 
 @Component({
   selector: 'app-version-history',
+  standalone: true,
   imports: [MatButtonModule, MatIconModule, MatProgressSpinnerModule, MatTooltipModule, RelativeTimePipe],
   templateUrl: './version-history.html',
   styleUrl: './version-history.scss',

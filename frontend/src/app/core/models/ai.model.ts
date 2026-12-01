@@ -1,3 +1,5 @@
+import { PageNumbering } from './document.model';
+
 export interface AiRewriteRequest {
   text: string;
   instruction?: string;
@@ -26,6 +28,8 @@ export interface AiActionRequest {
 
 export interface AiResponse {
   output: string;
+  /** Partial page-numbering settings when the request was a formatting directive. */
+  page_numbering?: Partial<PageNumbering>;
 }
 
 export interface AiActionInfo {

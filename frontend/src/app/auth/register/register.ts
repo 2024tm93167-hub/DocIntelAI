@@ -42,6 +42,7 @@ export class Register {
   readonly loading = signal(false);
   readonly errorMessage = signal<string | null>(null);
   readonly hidePassword = signal(true);
+  readonly isGuest = this.auth.isAnonymous;
 
   readonly form = this.fb.group(
     {
@@ -67,7 +68,11 @@ export class Register {
     const { name, email, password } = this.form.getRawValue();
 
     try {
-      await this.auth.register(name, email, password);
+      if (this.auth.isAnonymous()) {
+        await this.auth.linkAccount(name, email, password);
+      } else {
+        await this.auth.register(name, email, password);
+      }
       await firstValueFrom(this.userService.getMe()).catch(() => undefined);
       await this.router.navigateByUrl('/dashboard');
     } catch (error) {
@@ -81,6 +86,7 @@ export class Register {
     const code = (error as { code?: string })?.code ?? '';
     switch (code) {
       case 'auth/email-already-in-use':
+      case 'auth/credential-already-in-use':
         return 'An account already exists with this email.';
       case 'auth/weak-password':
         return 'Password is too weak. Use at least 6 characters.';

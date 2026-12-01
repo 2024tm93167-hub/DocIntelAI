@@ -1,6 +1,6 @@
 import { Component } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
+import { provideRouter, Router } from '@angular/router';
 import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { of } from 'rxjs';
@@ -32,10 +32,11 @@ describe('AppShell', () => {
         provideRouter([
           { path: 'dashboard', component: StubComponent },
           { path: 'documents/:id', component: StubComponent },
+          { path: 'auth/register', component: StubComponent },
         ]),
         provideHttpClient(),
         provideHttpClientTesting(),
-        { provide: AuthService, useValue: { currentUser: vi.fn(() => ({ email: 'a@e.com' })), logout: vi.fn().mockResolvedValue(undefined) } },
+        { provide: AuthService, useValue: { currentUser: vi.fn(() => ({ email: 'a@e.com' })), isAnonymous: vi.fn(() => false), logout: vi.fn().mockResolvedValue(undefined) } },
         { provide: UserService, useValue: { getMe: vi.fn().mockReturnValue({ subscribe: (obs: any) => { obs.next?.(mockUser); return { unsubscribe: () => {} }; } }) } },
         { provide: NotificationService, useValue: { success: vi.fn(), error: vi.fn(), info: vi.fn() } },
         { provide: DocumentService, useValue: { list: vi.fn().mockReturnValue(of(mockDocs)), create: vi.fn() } },
@@ -105,5 +106,12 @@ describe('AppShell', () => {
     expect(component.mobileOpen()).toBe(true);
     component.closeMobile();
     expect(component.mobileOpen()).toBe(false);
+  });
+
+  it('navigates to register from goRegister', async () => {
+    const router = TestBed.inject(Router);
+    const navigateSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    component.goRegister();
+    expect(navigateSpy).toHaveBeenCalledWith(['/auth/register']);
   });
 });

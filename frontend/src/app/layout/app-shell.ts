@@ -40,6 +40,7 @@ export class AppShell {
   readonly collapsed = signal(false);
   readonly mobileOpen = signal(false);
   readonly metricsEnabled = this.metrics.enabled;
+  readonly isGuest = this.auth.isAnonymous;
 
   readonly docsExpanded = signal(false);
   readonly sidebarDocs = signal<DocumentSummary[]>([]);
@@ -47,6 +48,9 @@ export class AppShell {
   readonly docsError = signal(false);
 
   readonly initials = computed(() => {
+    if (this.isGuest()) {
+      return 'G';
+    }
     const source = this.user()?.name ?? this.auth.currentUser()?.email ?? '?';
     return source.trim().charAt(0).toUpperCase();
   });
@@ -142,6 +146,11 @@ export class AppShell {
 
   isActive(path: string): boolean {
     return this.router.url.includes(path);
+  }
+
+  goRegister(): void {
+    this.closeMobile();
+    void this.router.navigate(['/auth/register']);
   }
 
   async logout(): Promise<void> {

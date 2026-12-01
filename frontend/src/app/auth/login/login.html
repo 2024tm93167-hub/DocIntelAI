@@ -57,6 +57,11 @@
           Sign In
         }
       </button>
+
+      <button mat-stroked-button class="auth-guest" type="button" (click)="continueAsGuest()" [disabled]="loading()">
+        Continue as guest
+      </button>
+      <p class="auth-guest-hint">No account needed — you can create one later to keep your work.</p>
     </form>
 
     <p class="auth-switch">

@@ -61,6 +61,19 @@
 .collaborator-avatars { display: flex; padding-right: 6px; }
 .collaborator-avatar { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: #e4e9f8; color: #34456b; font-size: 11px; border: 2px solid white; margin-left: -5px; }
 
+.remote-update-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--docintel-border, #e0e0e0);
+  background: var(--docintel-accent-soft, #eef2ff);
+  font-size: 0.85rem;
+
+  mat-icon { font-size: 18px; width: 18px; height: 18px; }
+  .spacer { flex: 1; }
+}
+
 .save-recovery {
   padding: 12px 24px;
   border-bottom: 1px solid var(--docintel-danger);

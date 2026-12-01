@@ -127,11 +127,11 @@ def export_document(
         media_type = "text/html"
         extension = "html"
     elif format == ExportFormat.docx:
-        body = prosemirror_to_docx(doc.title, doc.content)
+        body = prosemirror_to_docx(doc.title, doc.content, doc.page_numbering.model_dump() if doc.page_numbering else None)
         media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         extension = "docx"
     elif format == ExportFormat.pdf:
-        body = prosemirror_to_pdf(doc.title, doc.content)
+        body = prosemirror_to_pdf(doc.title, doc.content, doc.page_numbering.model_dump() if doc.page_numbering else None)
         media_type = "application/pdf"
         extension = "pdf"
     else:

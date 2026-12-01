@@ -66,6 +66,26 @@ export class Login {
     }
   }
 
+  async continueAsGuest(): Promise<void> {
+    if (this.loading()) {
+      return;
+    }
+
+    this.loading.set(true);
+    this.errorMessage.set(null);
+
+    try {
+      await this.auth.continueAsGuest();
+      await firstValueFrom(this.userService.getMe()).catch(() => undefined);
+      await this.router.navigateByUrl('/dashboard');
+    } catch (error) {
+      console.error('Guest sign-in error:', error);
+      this.errorMessage.set(this.mapError(error));
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
   private mapError(error: unknown): string {
     const code = (error as { code?: string })?.code ?? '';
     switch (code) {
@@ -77,8 +97,10 @@ export class Login {
         return 'Too many attempts. Please try again later.';
       case 'auth/network-request-failed':
         return 'Network error. Check your connection and try again.';
+      case 'auth/operation-not-allowed':
+        return 'Anonymous sign-in is not enabled. Contact the administrator.';
       default:
-        return 'Unable to sign in. Please try again.';
+        return `Unable to sign in (${code || 'unknown error'}). Please try again.`;
     }
   }
 }

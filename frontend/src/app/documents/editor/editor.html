@@ -39,11 +39,38 @@
         <button mat-menu-item (click)="openSidePanel('versions')"><mat-icon>history</mat-icon>Version history</button>
         <button mat-menu-item (click)="openSidePanel('suggestions')"><mat-icon>spellcheck</mat-icon>Writing suggestions</button>
         <button mat-menu-item (click)="openSidePanel('stats')"><mat-icon>analytics</mat-icon>Stats &amp; research metrics</button>
+        <button mat-menu-item [matMenuTriggerFor]="pageNumbersMenu"><mat-icon>format_list_numbered</mat-icon>Page numbers</button>
         <button mat-menu-item (click)="exportDocument('docx')"><mat-icon>download</mat-icon>Export Word (.docx)</button>
         <button mat-menu-item (click)="exportDocument('pdf')">Export PDF</button>
         <button mat-menu-item (click)="exportDocument('markdown')">Export Markdown</button>
         <button mat-menu-item (click)="exportDocument('html')">Export HTML</button>
         <button mat-menu-item (click)="exportDocument('text')">Export plain text</button>
+      </mat-menu>
+      <mat-menu #pageNumbersMenu="matMenu" panelClass="docintel-toolbar-menu">
+        <button mat-menu-item (click)="setPageNumbers(false)" [class.active]="!pageNumbersEnabled()"><mat-icon>block</mat-icon>None</button>
+        <div class="menu-divider"></div>
+        <button mat-menu-item (click)="setPageNumberPosition('header')" [class.active]="pageNumbersEnabled() && pageNumbers().position === 'header'"><mat-icon>vertical_align_top</mat-icon>Header</button>
+        <button mat-menu-item (click)="setPageNumberPosition('footer')" [class.active]="pageNumbersEnabled() && pageNumbers().position === 'footer'"><mat-icon>vertical_align_bottom</mat-icon>Footer</button>
+        <div class="menu-divider"></div>
+        <button mat-menu-item (click)="setPageNumberAlignment('left')" [class.active]="pageNumbersEnabled() && pageNumbers().alignment === 'left'"><mat-icon>format_align_left</mat-icon>Left</button>
+        <button mat-menu-item (click)="setPageNumberAlignment('center')" [class.active]="pageNumbersEnabled() && pageNumbers().alignment === 'center'"><mat-icon>format_align_center</mat-icon>Center</button>
+        <button mat-menu-item (click)="setPageNumberAlignment('right')" [class.active]="pageNumbersEnabled() && pageNumbers().alignment === 'right'"><mat-icon>format_align_right</mat-icon>Right</button>
+        <div class="menu-divider"></div>
+        <button mat-menu-item (click)="setPageNumberFormat('numeric')" [class.active]="pageNumbersEnabled() && pageNumbers().format === 'numeric'"><mat-icon>looks_one</mat-icon>1, 2, 3...</button>
+        <button mat-menu-item (click)="setPageNumberFormat('roman')" [class.active]="pageNumbersEnabled() && pageNumbers().format === 'roman'"><mat-icon>format_list_numbered</mat-icon>i, ii, iii...</button>
+        <button mat-menu-item (click)="setPageNumberFormat('dashed')" [class.active]="pageNumbersEnabled() && pageNumbers().format === 'dashed'"><mat-icon>remove</mat-icon>- 1 -</button>
+        <button mat-menu-item (click)="setPageNumberFormat('prefixed')" [class.active]="pageNumbersEnabled() && pageNumbers().format === 'prefixed'"><mat-icon>label</mat-icon>Page 1</button>
+        <div class="menu-divider"></div>
+        <button mat-menu-item (click)="toggleDifferentFirstPage()" [class.active]="pageNumbersEnabled() && pageNumbers().different_first_page"><mat-icon>first_page</mat-icon>Different first page</button>
+        <button mat-menu-item [matMenuTriggerFor]="startPageMenu"><mat-icon>pin</mat-icon>Start at page {{ pageNumbers().start_page }}</button>
+        <mat-menu #startPageMenu="matMenu" panelClass="docintel-toolbar-menu">
+          @for (p of pageNumberChoices(); track p) {
+            <button mat-menu-item [class.active]="pageNumbersEnabled() && pageNumbers().start_page === p" (click)="setPageNumberStart(p)">
+              <mat-icon>{{ p === 1 ? 'looks_one' : 'pin' }}</mat-icon>
+              <span>{{ p === 1 ? 'Every page' : 'Page ' + p }}</span>
+            </button>
+          }
+        </mat-menu>
       </mat-menu>
     </div>
   </header>
@@ -58,6 +85,18 @@
         <button mat-stroked-button (click)="downloadLocalDraft()">Download local draft</button>
         <button mat-stroked-button (click)="reloadLatestDocument()">Load latest</button>
       </div>
+    </div>
+  }
+
+  @if (remoteUpdateNotice(); as notice) {
+    <div class="remote-update-banner" role="status">
+      <mat-icon>group</mat-icon>
+      <span>{{ notice.who }} updated this document.</span>
+      <span class="spacer"></span>
+      <button mat-button (click)="reloadLatestDocument()">Review &amp; reload</button>
+      <button mat-icon-button (click)="remoteUpdateNotice.set(null)" aria-label="Dismiss update notice">
+        <mat-icon>close</mat-icon>
+      </button>
     </div>
   }
 
@@ -375,6 +414,19 @@
         </button>
       </div>
 
+      <div class="toolbar-divider"></div>
+
+      <div class="toolbar-group">
+        <button
+          mat-icon-button
+          [matMenuTriggerFor]="pageNumbersMenu"
+          [class.active]="pageNumbersEnabled()"
+          aria-label="Page numbers"
+          matTooltip="Page numbers">
+          <mat-icon>looks_one</mat-icon>
+        </button>
+      </div>
+
     </fieldset>
 
     <input #fileInput type="file" accept="image/*" hidden (change)="onImageFileSelected($event)" />
@@ -419,6 +471,13 @@
               </button>
               <button
                 class="tab"
+                [class.active]="sidePanelTab() === 'chat'"
+                (click)="sidePanelTab.set('chat')">
+                <mat-icon>chat</mat-icon>
+                Chat
+              </button>
+              <button
+                class="tab"
                 [class.active]="sidePanelTab() === 'suggestions'"
                 (click)="openSidePanel('suggestions')">
                 <mat-icon>lightbulb_outline</mat-icon>
@@ -447,6 +506,16 @@
                 (compare)="showDiff($event.version, $event.compareTo)"
                 (restore)="restoreVersion($event)" (remove)="deleteVersion($event)"
                 (reload)="reloadLatestDocument()" />
+            } @else if (sidePanelTab() === 'chat') {
+              <app-chat-panel
+                [session]="chatSession()"
+                [messages]="chatMessages()"
+                [loading]="chatLoading()"
+                [disabled]="editingLocked()"
+                [hasOlder]="chatHasOlder()"
+                (send)="sendChatMessage($event)"
+                (loadOlder)="loadOlderChatMessages()"
+                (delete)="deleteChatSession()" />
             } @else if (sidePanelTab() === 'ai') {
               <div class="ai-panel">
                 <div class="assistant-heading"><mat-icon>auto_awesome</mat-icon><h2>Writing assistant</h2></div>
@@ -534,6 +603,53 @@
                     <button mat-button (click)="titleOptions.set([])">Discard titles</button>
                   </section>
                 }
+                @if (pageNumberDraft(); as pnDraft) {
+                  <section class="pn-card" aria-label="Page number options">
+                    <h4><mat-icon>format_list_numbered</mat-icon> Page numbers</h4>
+                    <p class="pn-hint">Choose where and how page numbers appear, then apply.</p>
+                    <div class="pn-group">
+                      <span class="pn-label">Position</span>
+                      <div class="pn-chips">
+                        <button type="button" class="pn-chip" [class.active]="pnDraft.position === 'header'" (click)="updatePageNumberDraft({ position: 'header' })">Header</button>
+                        <button type="button" class="pn-chip" [class.active]="pnDraft.position === 'footer'" (click)="updatePageNumberDraft({ position: 'footer' })">Footer</button>
+                      </div>
+                    </div>
+                    <div class="pn-group">
+                      <span class="pn-label">Alignment</span>
+                      <div class="pn-chips">
+                        <button type="button" class="pn-chip" [class.active]="pnDraft.alignment === 'left'" (click)="updatePageNumberDraft({ alignment: 'left' })">Left</button>
+                        <button type="button" class="pn-chip" [class.active]="pnDraft.alignment === 'center'" (click)="updatePageNumberDraft({ alignment: 'center' })">Center</button>
+                        <button type="button" class="pn-chip" [class.active]="pnDraft.alignment === 'right'" (click)="updatePageNumberDraft({ alignment: 'right' })">Right</button>
+                      </div>
+                    </div>
+                    <div class="pn-group">
+                      <span class="pn-label">Format</span>
+                      <div class="pn-chips">
+                        <button type="button" class="pn-chip" [class.active]="pnDraft.format === 'numeric'" (click)="updatePageNumberDraft({ format: 'numeric' })">1, 2, 3…</button>
+                        <button type="button" class="pn-chip" [class.active]="pnDraft.format === 'roman'" (click)="updatePageNumberDraft({ format: 'roman' })">i, ii, iii…</button>
+                        <button type="button" class="pn-chip" [class.active]="pnDraft.format === 'dashed'" (click)="updatePageNumberDraft({ format: 'dashed' })">- 1 -</button>
+                        <button type="button" class="pn-chip" [class.active]="pnDraft.format === 'prefixed'" (click)="updatePageNumberDraft({ format: 'prefixed' })">Page 1</button>
+                      </div>
+                    </div>
+                    <div class="pn-group">
+                      <span class="pn-label">Start at page</span>
+                      <div class="pn-chips pn-chips-wrap">
+                        @for (p of pageNumberChoices(); track p) {
+                          <button type="button" class="pn-chip" [class.active]="pnDraft.start_page === p" (click)="updatePageNumberDraft({ start_page: p })">{{ p === 1 ? 'Every page' : 'Page ' + p }}</button>
+                        }
+                      </div>
+                    </div>
+                    <label class="pn-check">
+                      <input type="checkbox" [checked]="pnDraft.different_first_page" (change)="updatePageNumberDraft({ different_first_page: $any($event.target).checked })" />
+                      Different first page
+                    </label>
+                    <div class="pn-actions">
+                      <button mat-flat-button color="primary" (click)="applyPageNumberDraft()">Apply</button>
+                      <button mat-button (click)="dismissPageNumberDraft()">Discard</button>
+                    </div>
+                  </section>
+                }
+
                 @if (aiLoading()) {
                   <div class="generation-status" role="status"><mat-spinner diameter="24" /><p>{{ aiResultLabel() }} — working on your writing…</p></div>
                   <button mat-stroked-button class="ai-stop" (click)="stopAi()">
@@ -555,7 +671,7 @@
                     <div class="ai-output-actions">
                       <button mat-flat-button (click)="insertAtCursor()" [disabled]="aiLoading() || !!aiError() || editingLocked()">Insert at cursor</button>
                       <button mat-stroked-button (click)="insertAiOutput()" [disabled]="aiLoading() || !!aiError() || editingLocked()">Insert below</button>
-                      @if (aiMode() !== 'generate' && aiMode() !== 'continue' && aiMode() !== 'outline' && aiMode() !== 'headings') {
+                      @if (aiSelectionActive() || (aiMode() !== 'generate' && aiMode() !== 'continue' && aiMode() !== 'outline' && aiMode() !== 'headings')) {
                         <button mat-stroked-button (click)="applyAiOutput()" [disabled]="aiLoading() || !!aiError() || editingLocked()">{{ replaceLabel() }}</button>
                       }
                     </div>

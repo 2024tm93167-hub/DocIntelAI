@@ -301,10 +301,59 @@ def _docx_add_blocks(doc: Any, nodes: Sequence[dict[str, Any]], quote: bool = Fa
             _docx_add_blocks(doc, children, quote)
 
 
-def prosemirror_to_docx(title: str | None, content: dict[str, Any]) -> bytes:
+def _docx_page_field(paragraph: Any, fmt: str) -> None:
+    """Append a PAGE field (with optional prefix/suffix text) to a header/footer paragraph."""
+    if fmt == "prefixed":
+        paragraph.add_run("Page ")
+    if fmt == "dashed":
+        paragraph.add_run("- ")
+
+    fld = OxmlElement("w:fldSimple")
+    instr = " PAGE \\* ROMAN " if fmt == "roman" else " PAGE "
+    fld.set(qn("w:instr"), instr)
+    run = OxmlElement("w:r")
+    t = OxmlElement("w:t")
+    t.text = "1"
+    t.set(qn("xml:space"), "preserve")
+    run.append(t)
+    fld.append(run)
+    paragraph._p.append(fld)
+
+    if fmt == "dashed":
+        paragraph.add_run(" -")
+
+
+def prosemirror_to_docx(title: str | None, content: dict[str, Any], page_numbering: dict[str, Any] | None = None) -> bytes:
     doc = Document()
     doc.core_properties.title = title or "Untitled Document"
     doc.add_heading(title or "Untitled Document", level=0)
+
+    # Add page numbers if enabled
+    if page_numbering and page_numbering.get("enabled"):
+        section = doc.sections[0]
+        position = page_numbering.get("position", "header")
+        alignment = page_numbering.get("alignment", "center")
+        fmt = page_numbering.get("format", "numeric")
+        different_first = page_numbering.get("different_first_page", False)
+
+        if different_first:
+            section.different_first_page_header_footer = True
+            # Keep page 1 blank: unlink the first-page header/footer so it does
+            # not inherit the numbered regular header/footer.
+            first_hf = section.first_page_header if position == "header" else section.first_page_footer
+            first_hf.is_linked_to_previous = False
+
+        # The PAGE field lives in the regular header/footer: it numbers every
+        # page, or pages 2+ only when "different first page" is enabled.
+        # NOTE: "start_page" (numbering begins on a later page) is honored in
+        # the editor preview and PDF export. DOCX cannot skip leading pages
+        # without a section break at a content position the backend cannot
+        # measure, so exported DOCX shows physical page numbers on all pages.
+        target = section.header if position == "header" else section.footer
+        paragraph = target.paragraphs[0]
+        paragraph.alignment = _DOCX_ALIGN.get(alignment, WD_ALIGN_PARAGRAPH.CENTER)
+        _docx_page_field(paragraph, fmt)
+
     _docx_add_blocks(doc, _prosemirror_children(content))
     buffer = io.BytesIO()
     doc.save(buffer)
@@ -533,9 +582,78 @@ def _pdf_blocks(nodes: Sequence[dict[str, Any]], styles: dict[str, ParagraphStyl
     return flowables
 
 
-def prosemirror_to_pdf(title: str | None, content: dict[str, Any]) -> bytes:
+def _roman(num: int) -> str:
+    """Convert integer to Roman numerals (1-3999)."""
+    if num < 1 or num > 3999:
+        return str(num)
+    values = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+    symbols = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
+    result = ""
+    for i in range(len(values)):
+        while num >= values[i]:
+            result += symbols[i]
+            num -= values[i]
+    return result
+
+
+def _format_page_number(num: int, fmt: str) -> str:
+    """Format page number according to the chosen format."""
+    if fmt == "roman":
+        return _roman(num)
+    if fmt == "dashed":
+        return f"- {num} -"
+    if fmt == "prefixed":
+        return f"Page {num}"
+    return str(num)
+
+
+def prosemirror_to_pdf(title: str | None, content: dict[str, Any], page_numbering: dict[str, Any] | None = None) -> bytes:
     buffer = io.BytesIO()
     styles = _pdf_styles()
+
+    # Page number configuration
+    pn_enabled = page_numbering and page_numbering.get("enabled")
+    pn_position = page_numbering.get("position", "header") if pn_enabled else None
+    pn_alignment = page_numbering.get("alignment", "center") if pn_enabled else None
+    pn_format = page_numbering.get("format", "numeric") if pn_enabled else None
+    pn_different_first = page_numbering.get("different_first_page", False) if pn_enabled else False
+    pn_start_page = page_numbering.get("start_page", 1) if pn_enabled else 1
+
+    def on_page(canvas, doc):
+        """Render page number on each page."""
+        if not pn_enabled:
+            return
+        if doc.page < pn_start_page:
+            return
+        if pn_different_first and doc.page == 1:
+            return
+
+        page_num = doc.page - pn_start_page + 1
+        text = _format_page_number(page_num, pn_format)
+
+        # Position: header (top) or footer (bottom)
+        if pn_position == "header":
+            y = 10 * mm
+        else:
+            y = A4[1] - 15 * mm
+
+        # Alignment
+        if pn_alignment == "left":
+            x = 25 * mm
+        elif pn_alignment == "right":
+            x = A4[0] - 25 * mm
+        else:  # center
+            x = A4[0] / 2
+
+        canvas.setFont("Helvetica", 9)
+        canvas.setFillColor(colors.HexColor("#666666"))
+        if pn_alignment == "center":
+            canvas.drawCentredString(x, y, text)
+        elif pn_alignment == "right":
+            canvas.drawRightString(x, y, text)
+        else:
+            canvas.drawString(x, y, text)
+
     document = SimpleDocTemplate(
         buffer,
         pagesize=A4,
@@ -544,6 +662,8 @@ def prosemirror_to_pdf(title: str | None, content: dict[str, Any]) -> bytes:
         rightMargin=25 * mm,
         topMargin=22 * mm,
         bottomMargin=22 * mm,
+        onFirstPage=on_page if pn_enabled and not pn_different_first else None,
+        onLaterPages=on_page if pn_enabled else None,
     )
     story: list[Any] = [Paragraph(xml_escape(title or "Untitled Document"), styles["Title"])]
     story.extend(_pdf_blocks(_prosemirror_children(content), styles))

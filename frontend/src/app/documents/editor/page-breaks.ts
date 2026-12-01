@@ -3,6 +3,8 @@ import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import type { EditorView } from '@tiptap/pm/view';
 
+import type { PageNumbering } from '../../core/models/document.model';
+
 /**
  * Real pagination for the editor: measures each top-level block's rendered
  * height (and each list item inside list blocks) and inserts non-editable
@@ -16,13 +18,51 @@ import type { EditorView } from '@tiptap/pm/view';
  * touched, so autosave, undo/redo, selections and collaboration are unaffected.
  */
 
-export const PAGE_HEIGHT = 1120;        // matches .editor-canvas min-height
+const PAGE_HEIGHT = 1120;        // matches .editor-canvas min-height
 export const PAGE_MARGIN_V = 80;        // top/bottom page margin (canvas padding)
 export const PAGE_GAP_BAND = 48;        // gray band shown between pages
 export const PAGE_CONTENT_HEIGHT = PAGE_HEIGHT - PAGE_MARGIN_V * 2; // 960
 export const GAP_CLASS = 'pm-page-gap';
 export const BAND_CLASS = 'pm-page-gap-band';
 const LIST_TYPES = new Set(['bulletList', 'orderedList', 'taskList']);
+
+/** Convert a number to Roman numerals (1-3999). */
+export function toRoman(num: number): string {
+  if (num < 1 || num > 3999) return String(num);
+  const values = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1];
+  const symbols = ['M', 'CM', 'D', 'CD', 'C', 'XC', 'L', 'XL', 'X', 'IX', 'V', 'IV', 'I'];
+  let result = '';
+  for (let i = 0; i < values.length; i++) {
+    while (num >= values[i]) {
+      result += symbols[i];
+      num -= values[i];
+    }
+  }
+  return result;
+}
+
+/** Format a page number according to the chosen format. */
+export function formatPageNumber(num: number, format: string): string {
+  switch (format) {
+    case 'roman': return toRoman(num);
+    case 'dashed': return `- ${num} -`;
+    case 'prefixed': return `Page ${num}`;
+    default: return String(num);
+  }
+}
+
+/**
+ * Physical page → displayed page number, or null when the page is unnumbered.
+ * Pages before `start_page` are skipped; numbering restarts at 1 on the start
+ * page. "Different first page" additionally blanks physical page 1.
+ */
+export function pageNumberFor(physPage: number, pn: PageNumbering | undefined): number | null {
+  if (!pn?.enabled) return null;
+  const start = pn.start_page ?? 1;
+  if (physPage < start) return null;
+  if (pn.different_first_page && physPage === 1) return null;
+  return physPage - start + 1;
+}
 
 /** A position in the doc where a page break is allowed to land. */
 export interface PagePoint {
@@ -45,6 +85,8 @@ export interface PageGapSpec {
   bandTop: number;
   /** Gray band height in px. */
   bandHeight: number;
+  /** Page number for this gap (if page numbers are enabled). */
+  pageNumber?: number;
 }
 
 /**
@@ -82,6 +124,7 @@ export function computePageGaps(
         height: fill + marginV * 2 + bandH,
         bandTop: fill + marginV,
         bandHeight: bandH,
+        pageNumber: gaps.length + 2, // First gap starts page 2
       });
       gapBefore.add(k);
       // Points k..i all start the new page; used = their combined strides.
@@ -189,7 +232,36 @@ function measureStrides(view: EditorView, points: RawPoint[], zoom: number): num
   });
 }
 
-function measurePageGaps(view: EditorView): GapMeasurement {
+function pageNumberEl(num: number, pn: PageNumbering, top: string, left: string, right: string): HTMLElement {
+  const el = document.createElement('div');
+  el.className = 'pm-page-number';
+  el.textContent = formatPageNumber(num, pn.format);
+  el.style.position = 'absolute';
+  el.style.top = top;
+  if (pn.alignment === 'left') {
+    el.style.left = left;
+  } else if (pn.alignment === 'right') {
+    el.style.right = right;
+  } else {
+    el.style.left = '50%';
+    el.style.transform = 'translateX(-50%)';
+  }
+  el.style.fontSize = '11px';
+  el.style.color = '#666';
+  el.style.pointerEvents = 'none';
+  el.style.userSelect = 'none';
+  return el;
+}
+
+function edgePageNumber(num: number, pn: PageNumbering, top: string): HTMLElement {
+  const wrap = document.createElement('div');
+  wrap.className = 'pm-page-num-edge';
+  wrap.style.cssText = 'height:0;position:relative;overflow:visible;';
+  wrap.appendChild(pageNumberEl(num, pn, top, '0px', '0px'));
+  return wrap;
+}
+
+function measurePageGaps(view: EditorView, options: PageBreaksOptions): GapMeasurement {
   const empty: GapMeasurement = { set: DecorationSet.empty, signature: 'none', pageCount: 1 };
   const dom = view.dom as HTMLElement;
   if (!dom.isConnected || dom.children.length === 0) return empty;
@@ -211,6 +283,14 @@ function measurePageGaps(view: EditorView): GapMeasurement {
     contentH, PAGE_MARGIN_V, PAGE_GAP_BAND,
   );
 
+  const pnOption = typeof options.pageNumbers === 'function' ? options.pageNumbers() : options.pageNumbers;
+  const pn = pnOption?.enabled ? pnOption : undefined;
+  const isHeader = pn?.position === 'header';
+  const shownPage = (physPage: number): number | null => pageNumberFor(physPage, pn);
+  // ProseMirror skips re-rendering widgets whose `key` is unchanged, so the
+  // page-number settings must be part of every widget key or the preview
+  // would keep showing stale numbers after a settings change.
+  const pnKey = pn ? JSON.stringify(pn) : '';
   const decorations: Decoration[] = [];
   for (const spec of specs) {
     const el = points[spec.index]?.el;
@@ -235,16 +315,66 @@ function measurePageGaps(view: EditorView): GapMeasurement {
           band.style.top = `${spec.bandTop}px`;
           band.style.height = `${spec.bandHeight}px`;
           gap.appendChild(band);
+
+          // spec.pageNumber is the page that starts after this gap. A header
+          // number belongs to that page (top margin after the band); a footer
+          // number belongs to the page above (bottom margin before the band).
+          const afterPage = spec.pageNumber;
+          if (pn && afterPage) {
+            const physPage = isHeader ? afterPage : afterPage - 1;
+            const num = shownPage(physPage);
+            if (num !== null) {
+              const top = isHeader
+                ? `${spec.bandTop + spec.bandHeight + (PAGE_MARGIN_V - 14) / 2}px`
+                : `${spec.bandTop - PAGE_MARGIN_V / 2 - 7}px`;
+              gap.appendChild(pageNumberEl(num, pn, top, `${bleedL}px`, `${bleedR}px`));
+            }
+          }
+
           return gap;
         },
-        { side: -1, ignoreSelection: true, key: `${GAP_CLASS}-${spec.pos}-${Math.round(spec.height)}` },
+        { side: -1, ignoreSelection: true, key: `${GAP_CLASS}-${spec.pos}-${spec.pageNumber ?? 0}-${Math.round(spec.height)}|${pnKey}` },
       ),
     );
   }
 
+  // Edge pages have no adjacent gap: page 1's header sits before the first
+  // block and the last page's footer sits after the last block. Zero-height
+  // widgets keep layout untouched while the number overlays the page margin.
+  if (pn && points.length > 0 && canvasRect) {
+    const firstEl = points[0].el;
+    const lastEl = points[points.length - 1].el;
+    const firstRect = firstEl?.getBoundingClientRect();
+    const lastRect = lastEl?.getBoundingClientRect();
+    const totalPages = specs.length + 1;
+    const firstNum = shownPage(1);
+    const lastNum = shownPage(totalPages);
+    if (isHeader && firstNum !== null) {
+      // ~24px below the canvas top edge, centered in the header margin.
+      const top = firstRect ? `${(canvasRect.top + 25 - firstRect.top) / zoom}px` : `-${padTop - 24}px`;
+      decorations.push(
+        Decoration.widget(points[0].pos, () => edgePageNumber(firstNum, pn, top), {
+          side: -1, ignoreSelection: true, key: `${GAP_CLASS}-pn-start-${firstNum}|${pnKey}`,
+        }),
+      );
+    }
+    if (!isHeader && lastNum !== null) {
+      // Centered in the bottom margin: canvas bottom minus half the margin,
+      // measured from the last block's bottom edge.
+      const top = lastRect
+        ? `${Math.max(4, (canvasRect.bottom - 41 - lastRect.bottom) / zoom)}px`
+        : `${padBottom - 34}px`;
+      decorations.push(
+        Decoration.widget(view.state.doc.content.size, () => edgePageNumber(lastNum, pn, top), {
+          side: 1, ignoreSelection: true, key: `${GAP_CLASS}-pn-end-${lastNum}|${pnKey}`,
+        }),
+      );
+    }
+  }
+
   return {
     set: DecorationSet.create(view.state.doc, decorations),
-    signature: specs.map(s => `${s.pos}:${Math.round(s.height)}`).join('|'),
+    signature: specs.map(s => `${s.pos}:${Math.round(s.height)}`).join('|') + `|pn:${pn ? JSON.stringify(pn) : ''}`,
     pageCount: specs.length + 1,
   };
 }
@@ -252,6 +382,9 @@ function measurePageGaps(view: EditorView): GapMeasurement {
 export interface PageBreaksOptions {
   /** Called with the measured page count after every re-layout. */
   onPageCount?: (count: number) => void;
+  /** Page number settings for rendering in the preview. Accepts a getter so
+   *  settings changes are picked up without recreating the editor. */
+  pageNumbers?: PageNumbering | (() => PageNumbering | undefined);
 }
 
 export interface PageBreaksStorage {
@@ -265,6 +398,7 @@ export const PageBreaks = Extension.create<PageBreaksOptions, PageBreaksStorage>
   addOptions() {
     return {
       onPageCount: undefined,
+      pageNumbers: undefined,
     };
   },
 
@@ -304,7 +438,7 @@ export const PageBreaks = Extension.create<PageBreaksOptions, PageBreaksStorage>
             raf = 0;
             if (view.isDestroyed) return;
             try {
-              const { set, signature: sig, pageCount } = measurePageGaps(view);
+              const { set, signature: sig, pageCount } = measurePageGaps(view, options);
               if (storage.pageBreaks) storage.pageBreaks.pageCount = pageCount;
               if (pageCount !== lastPageCount) {
                 lastPageCount = pageCount;

@@ -8,8 +8,12 @@
       </div>
     </div>
 
-    <h2 class="auth-title">Create your account</h2>
-    <p class="auth-subtitle">Start writing with AI-assisted editing and version control.</p>
+    <h2 class="auth-title">{{ isGuest() ? 'Save your work' : 'Create your account' }}</h2>
+    <p class="auth-subtitle">
+      {{ isGuest()
+        ? 'You are in guest mode. Create an account to keep your documents permanently.'
+        : 'Start writing with AI-assisted editing and version control.' }}
+    </p>
 
     <form [formGroup]="form" (ngSubmit)="submit()" class="auth-form">
       <mat-form-field appearance="outline">
@@ -79,7 +83,7 @@
         @if (loading()) {
           <mat-spinner diameter="20" />
         } @else {
-          Create Account
+          {{ isGuest() ? 'Create Account & Keep My Work' : 'Create Account' }}
         }
       </button>
     </form>

@@ -10,6 +10,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Editor } from './editor';
 import { AiService } from '../../core/services/ai.service';
+import { DocumentWsService } from '../../core/services/document-ws.service';
+import { ChatService } from '../../core/services/chat.service';
 import { NotificationService } from '../../core/services/notification.service';
 import { Document } from '../../core/models/document.model';
 import { VersionSummary } from '../../core/models/version.model';
@@ -19,6 +21,7 @@ const ai = { rewrite: vi.fn(), generateStream: vi.fn(), summarize: vi.fn(), acti
 const savedDocument: Document = {
   id: 'doc', title: 'Current', owner_id: 'owner', content: { type: 'doc', content: [] },
   revision: 5, word_count: 0, updated_by: 'owner', created_at: null, updated_at: null,
+  page_numbering: { enabled: false, position: 'header', alignment: 'center', format: 'numeric', different_first_page: false, start_page: 1 },
 };
 const savedVersion: VersionSummary = {
   id: 'version', document_id: 'doc', title: 'Earlier', label: null, word_count: 2, created_at: null,
@@ -35,6 +38,14 @@ describe('Editor AI acceptance', () => {
       imports: [Editor],
       providers: [provideRouter([]), provideHttpClient(), provideHttpClientTesting(),
         { provide: AiService, useValue: ai },
+        {
+          provide: ChatService,
+          useValue: {
+            getOrCreateSession: () => of({ id: 's1', documentId: 'doc', messageCount: 0, lastMessageAt: null, lastMessagePreview: '' }),
+            getSession: vi.fn(), getMessages: () => of([]),
+            sendMessage: vi.fn(), sendAssistantMessage: vi.fn(), deleteSession: vi.fn(),
+          },
+        },
         { provide: NotificationService, useValue: { success: vi.fn(), error: vi.fn(), info: vi.fn() } },
       ],
     });
@@ -92,6 +103,25 @@ describe('Editor AI acceptance', () => {
     expect(types).toEqual(expect.arrayContaining(['paragraph', 'heading', 'bulletList']));
     const heading = (tiptap.getJSON().content ?? []).find((n: { type: string }) => n.type === 'heading');
     expect(heading?.attrs?.['level']).toBe(1);
+  });
+
+  it('routes a typed instruction to generate when the document is empty', () => {
+    ai.action.mockClear();
+    tiptap.commands.clearContent();
+    component.aiInstruction.setValue('Write about marine biology');
+    component.runQuickAction('improve');
+    expect(component.aiMode()).toBe('generate');
+    expect(component.aiPrompt.value).toBe('Write about marine biology');
+    expect(ai.action).toHaveBeenCalledWith(expect.objectContaining({ action: 'generate' }));
+  });
+
+  it('still rejects a quick action with no text and no instruction', () => {
+    ai.action.mockClear();
+    tiptap.commands.clearContent();
+    const notifications = TestBed.inject(NotificationService) as unknown as { info: ReturnType<typeof vi.fn> };
+    component.runQuickAction('improve');
+    expect(notifications.info).toHaveBeenCalledWith('Write some text or enter a topic first.');
+    expect(ai.action).not.toHaveBeenCalled();
   });
 
   it('cancels a rewrite when changing modes', () => {
@@ -178,5 +208,135 @@ describe('Editor AI acceptance', () => {
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Storage unavailable'); });
     expect(() => component.resizePanelWithKeyboard(new KeyboardEvent('keydown', { key: 'Home' }))).not.toThrow();
     expect(component.sidePanelWidth()).toBe(260);
+  });
+
+  it('sends page-number settings through autosave with the pending content draft', () => {
+    component.autosave.initialize(savedDocument);
+    component['editorReady'] = true;
+    component.titleControl.setValue('Current', { emitEvent: false });
+    // A content edit is already queued when the user toggles page numbers —
+    // the serialized draft must carry both, not drop either.
+    component.autosave.queue({ title: 'Current', content: tiptap.getJSON() });
+    component.setPageNumbers(true);
+    component.autosave.flush();
+    const request = TestBed.inject(HttpTestingController).expectOne(`${environment.apiBaseUrl}/documents/doc`);
+    expect(request.request.body.title).toBe('Current');
+    expect(request.request.body.content).toEqual(tiptap.getJSON());
+    expect(request.request.body.page_numbering).toEqual({
+      enabled: true, position: 'header', alignment: 'center',
+      format: 'numeric', different_first_page: false, start_page: 1,
+    });
+    expect(request.request.body.base_revision).toBe(5);
+    request.flush({ ...savedDocument, revision: 6 });
+    expect(component.autosave.status()).toBe('saved');
+  });
+
+  it('shows a page-number picker for AI directives and applies the confirmed draft', () => {
+    component.autosave.initialize(savedDocument);
+    component['editorReady'] = true;
+    component.titleControl.setValue('Current', { emitEvent: false });
+    ai.action.mockReturnValue(of({
+      output: 'Done.',
+      page_numbering: { enabled: true, position: 'footer', format: 'roman' },
+    }));
+    component.runAi();
+    // The directive opens the picker — nothing is persisted yet.
+    expect(component.pageNumberDraft()?.position).toBe('footer');
+    expect(component.pageNumberDraft()?.format).toBe('roman');
+    expect(component.pageNumbers().enabled).toBe(false);
+    TestBed.inject(HttpTestingController).expectNone(`${environment.apiBaseUrl}/documents/doc`);
+
+    component.updatePageNumberDraft({ alignment: 'right' });
+    component.applyPageNumberDraft();
+    expect(component.pageNumberDraft()).toBeNull();
+    component.autosave.flush();
+    const request = TestBed.inject(HttpTestingController).expectOne(`${environment.apiBaseUrl}/documents/doc`);
+    // Unspecified fields keep their current values rather than resetting.
+    expect(request.request.body.page_numbering).toEqual({
+      enabled: true, position: 'footer', alignment: 'right',
+      format: 'roman', different_first_page: false, start_page: 1,
+    });
+    request.flush({ ...savedDocument, revision: 6 });
+    expect(component.pageNumbers().format).toBe('roman');
+  });
+
+  it('handles a formatting-only AI response with the picker and no error', () => {
+    component.autosave.initialize(savedDocument);
+    component['editorReady'] = true;
+    component.titleControl.setValue('Current', { emitEvent: false });
+    ai.action.mockReturnValue(of({ output: '', page_numbering: { enabled: true } }));
+    component.runAi();
+    expect(component.aiOutput()).toBe('');
+    expect(component.aiError()).toBeNull();
+    expect(component.aiLoading()).toBe(false);
+    expect(component.pageNumberDraft()?.enabled).toBe(true);
+    expect(component.pageNumbers().enabled).toBe(false);
+
+    component.applyPageNumberDraft();
+    component.autosave.flush();
+    const request = TestBed.inject(HttpTestingController).expectOne(`${environment.apiBaseUrl}/documents/doc`);
+    expect(request.request.body.page_numbering.enabled).toBe(true);
+    request.flush({ ...savedDocument, revision: 6 });
+  });
+
+  it('discards the page-number picker without persisting', () => {
+    component.autosave.initialize(savedDocument);
+    component['editorReady'] = true;
+    component.titleControl.setValue('Current', { emitEvent: false });
+    ai.action.mockReturnValue(of({ output: '', page_numbering: { enabled: true, position: 'footer' } }));
+    component.runAi();
+    component.dismissPageNumberDraft();
+    expect(component.pageNumberDraft()).toBeNull();
+    component.autosave.flush();
+    TestBed.inject(HttpTestingController).expectNone(`${environment.apiBaseUrl}/documents/doc`);
+  });
+
+  it('applies a page-number disable directive immediately without the picker', () => {
+    component.autosave.initialize({ ...savedDocument, page_numbering: { ...savedDocument.page_numbering, enabled: true } });
+    component['editorReady'] = true;
+    component.titleControl.setValue('Current', { emitEvent: false });
+    ai.action.mockReturnValue(of({ output: '', page_numbering: { enabled: false } }));
+    component.runAi();
+    expect(component.pageNumberDraft()).toBeNull();
+    expect(component.pageNumbers().enabled).toBe(false);
+    component.autosave.flush();
+    const request = TestBed.inject(HttpTestingController).expectOne(`${environment.apiBaseUrl}/documents/doc`);
+    expect(request.request.body.page_numbering.enabled).toBe(false);
+    request.flush({ ...savedDocument, revision: 6 });
+  });
+
+  const remoteUpdate = (revision: number) =>
+    JSON.stringify({ type: 'document_updated', document_id: 'doc', revision, updated_by: 'other-user', updated_by_name: 'Bob' });
+
+  it('reloads the document when a collaborator saves and local state is clean', () => {
+    const http = TestBed.inject(HttpTestingController);
+    const ws = TestBed.inject(DocumentWsService);
+    component.autosave.initialize(savedDocument);
+    (ws as unknown as { handleMessage(raw: string): void }).handleMessage(remoteUpdate(6));
+    TestBed.tick();
+    const reload = http.expectOne(`${environment.apiBaseUrl}/documents/doc`);
+    reload.flush({ ...savedDocument, revision: 7 });
+    http.expectOne(`${environment.apiBaseUrl}/documents/doc/versions`).flush([]);
+  });
+
+  it('defers the collaborator reload until pending local edits finish saving', () => {
+    const http = TestBed.inject(HttpTestingController);
+    const ws = TestBed.inject(DocumentWsService);
+    component.autosave.initialize(savedDocument);
+    component['editorReady'] = true;
+    component.autosave.queue({ title: 'Current', content: tiptap.getJSON() });
+    (ws as unknown as { handleMessage(raw: string): void }).handleMessage(remoteUpdate(6));
+    TestBed.tick();
+    // Local draft is still unsaved — the remote revision must not reload yet.
+    http.expectNone(`${environment.apiBaseUrl}/documents/doc`);
+
+    // Once the local save lands, the deferred reload fires on its own.
+    component.autosave.flush();
+    const save = http.expectOne(`${environment.apiBaseUrl}/documents/doc`);
+    save.flush({ ...savedDocument, revision: 7 });
+    TestBed.tick();
+    const reload = http.expectOne(`${environment.apiBaseUrl}/documents/doc`);
+    reload.flush({ ...savedDocument, revision: 8 });
+    http.expectOne(`${environment.apiBaseUrl}/documents/doc/versions`).flush([]);
   });
 });

@@ -43,7 +43,7 @@ export class DocumentAutosaveService implements OnDestroy {
     const document = this.document();
     if (!document || !this.pending || this.inFlight || this.status() === 'conflict' || this.status() === 'error') return;
     const draft = this.pending;
-    if (!draft.title.trim() || draft.title.length > 200) {
+    if (!draft.title?.trim() || draft.title.length > 200) {
       this.saveState.set('error');
       this.errorMessage.set('Use a document title between 1 and 200 characters, then retry.');
       return;

@@ -2,6 +2,22 @@ import { describe, expect, it } from 'vitest';
 
 import { aiOutputToHtml, aiOutputToNodes, docToMarkdown, parseInline } from './ai-output';
 
+interface SpecNode {
+  type: string;
+  attrs?: Record<string, unknown>;
+  text?: string;
+  marks?: { type: string }[];
+  content?: SpecNode[];
+}
+
+/** First text of a table cell: tableCell > paragraph > text. */
+function cellText(cell: SpecNode): string {
+  return (cell.content?.[0]?.content ?? []).map(n => n.text ?? '').join('');
+}
+function cellAlign(cell: SpecNode): unknown {
+  return cell.content?.[0]?.attrs?.['textAlign'];
+}
+
 describe('aiOutputToNodes', () => {
   it('returns a single paragraph for plain text', () => {
     expect(aiOutputToNodes('Hello world.')).toEqual([
@@ -44,6 +60,45 @@ describe('aiOutputToNodes', () => {
   it('maps horizontal rules and blockquotes', () => {
     const nodes = aiOutputToNodes('above\n\n---\n\n> a wise note');
     expect(nodes.map(n => n.type)).toEqual(['paragraph', 'horizontalRule', 'blockquote']);
+  });
+
+  it('parses GFM pipe tables into table nodes with header and body cells', () => {
+    const nodes = aiOutputToNodes('| Name | Score |\n| --- | --- |\n| Ann | 9 |\n| Bo | 7 |') as SpecNode[];
+    expect(nodes).toHaveLength(1);
+    const table = nodes[0];
+    expect(table.type).toBe('table');
+    const rows = table.content ?? [];
+    expect(rows.map(r => r.type)).toEqual(['tableRow', 'tableRow', 'tableRow']);
+    expect((rows[0].content ?? []).map(c => c.type)).toEqual(['tableHeader', 'tableHeader']);
+    expect((rows[1].content ?? []).map(c => c.type)).toEqual(['tableCell', 'tableCell']);
+    expect(cellText(rows[0].content![0])).toBe('Name');
+    expect(cellText(rows[1].content![0])).toBe('Ann');
+    expect(cellText(rows[2].content![1])).toBe('7');
+  });
+
+  it('maps column alignment markers to paragraph textAlign', () => {
+    const nodes = aiOutputToNodes('| L | C | R |\n| :--- | :---: | ---: |\n| a | b | c |') as SpecNode[];
+    const header = nodes[0].content?.[0];
+    expect((header?.content ?? []).map(cellAlign)).toEqual(['left', 'center', 'right']);
+  });
+
+  it('pads short rows and truncates long rows to the header width', () => {
+    const nodes = aiOutputToNodes('| A | B |\n| --- | --- |\n| 1 |\n| 1 | 2 | 3 |') as SpecNode[];
+    const rows = nodes[0].content ?? [];
+    expect(rows[1].content).toHaveLength(2);
+    expect(rows[2].content).toHaveLength(2);
+  });
+
+  it('keeps inline marks and escaped pipes inside cells', () => {
+    const nodes = aiOutputToNodes('| A | B |\n| --- | --- |\n| **bold** | a \\| b |') as SpecNode[];
+    const row = nodes[0].content?.[1];
+    expect(row?.content?.[0]?.content?.[0]?.content?.[0]?.marks?.[0]?.type).toBe('bold');
+    expect(cellText(row!.content![1])).toBe('a | b');
+  });
+
+  it('does not treat pipe text without a delimiter row as a table', () => {
+    const nodes = aiOutputToNodes('a | b\n\nnext line');
+    expect(nodes.every(n => n.type === 'paragraph')).toBe(true);
   });
 
   it('parses inline bold, italic, code, strike and links', () => {
@@ -114,6 +169,31 @@ describe('docToMarkdown', () => {
     ];
     expect(docToMarkdown(content)).toBe('1. x\n2. x');
   });
+
+  it('serializes tables back to GFM pipe syntax', () => {
+    const content = [
+      {
+        type: 'table',
+        content: [
+          {
+            type: 'tableRow',
+            content: ['A', 'B'].map(text => ({
+              type: 'tableHeader',
+              content: [{ type: 'paragraph', content: [{ type: 'text', text }] }],
+            })),
+          },
+          {
+            type: 'tableRow',
+            content: ['1', 'a | b'].map(text => ({
+              type: 'tableCell',
+              content: [{ type: 'paragraph', content: [{ type: 'text', text }] }],
+            })),
+          },
+        ],
+      },
+    ];
+    expect(docToMarkdown(content)).toBe('| A | B |\n| --- | --- |\n| 1 | a \\| b |');
+  });
 });
 
 describe('aiOutputToHtml', () => {
@@ -132,5 +212,13 @@ describe('aiOutputToHtml', () => {
   it('renders inline emphasis safely', () => {
     const html = aiOutputToHtml('say **yes**');
     expect(html).toBe('<p>say <strong>yes</strong></p>');
+  });
+
+  it('renders tables as HTML with alignment', () => {
+    const html = aiOutputToHtml('| A | B |\n| :--- | ---: |\n| 1 | 2 |');
+    expect(html).toContain('<table>');
+    expect(html).toContain('<th style="text-align:left">A</th>');
+    expect(html).toContain('<td style="text-align:right">2</td>');
+    expect(html).toContain('</tbody></table>');
   });
 });

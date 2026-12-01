@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { computePageGaps, PAGE_CONTENT_HEIGHT, PAGE_GAP_BAND, PAGE_MARGIN_V, PagePoint } from './page-breaks';
+import { computePageGaps, formatPageNumber, pageNumberFor, PAGE_CONTENT_HEIGHT, PAGE_GAP_BAND, PAGE_MARGIN_V, PagePoint, toRoman } from './page-breaks';
+import type { PageNumbering } from '../../core/models/document.model';
 
 const CONTENT = PAGE_CONTENT_HEIGHT; // 960
 const MARGIN = PAGE_MARGIN_V;        // 80
@@ -101,5 +102,75 @@ describe('computePageGaps', () => {
   it('leaves top whitespace equal to fill + margins, not a raw seam', () => {
     const gaps = computePageGaps(pts(900, 200), CONTENT, MARGIN, BAND);
     expect(gaps[0].height - gaps[0].bandHeight - (960 - 900)).toBe(2 * MARGIN);
+  });
+
+  it('assigns sequential page numbers starting at 2 for the first gap', () => {
+    const gaps = computePageGaps(pts(600, 500, 500, 200), CONTENT, MARGIN, BAND);
+    expect(gaps.map(g => g.pageNumber)).toEqual([2, 3]);
+  });
+});
+
+describe('toRoman', () => {
+  it('converts numbers to roman numerals', () => {
+    expect(toRoman(1)).toBe('I');
+    expect(toRoman(4)).toBe('IV');
+    expect(toRoman(9)).toBe('IX');
+    expect(toRoman(14)).toBe('XIV');
+    expect(toRoman(40)).toBe('XL');
+    expect(toRoman(90)).toBe('XC');
+    expect(toRoman(400)).toBe('CD');
+    expect(toRoman(900)).toBe('CM');
+    expect(toRoman(1994)).toBe('MCMXCIV');
+    expect(toRoman(2024)).toBe('MMXXIV');
+  });
+
+  it('falls back to the plain number outside 1-3999', () => {
+    expect(toRoman(0)).toBe('0');
+    expect(toRoman(4000)).toBe('4000');
+    expect(toRoman(-5)).toBe('-5');
+  });
+});
+
+describe('formatPageNumber', () => {
+  it('formats numeric, roman, dashed and prefixed styles', () => {
+    expect(formatPageNumber(3, 'numeric')).toBe('3');
+    expect(formatPageNumber(4, 'roman')).toBe('IV');
+    expect(formatPageNumber(2, 'dashed')).toBe('- 2 -');
+    expect(formatPageNumber(1, 'prefixed')).toBe('Page 1');
+  });
+
+  it('defaults unknown formats to the plain number', () => {
+    expect(formatPageNumber(7, 'unknown')).toBe('7');
+  });
+});
+
+const pn = (overrides: Partial<PageNumbering> = {}): PageNumbering => ({
+  enabled: true, position: 'header', alignment: 'center',
+  format: 'numeric', different_first_page: false, start_page: 1, ...overrides,
+});
+
+describe('pageNumberFor', () => {
+  it('returns null when numbering is disabled or settings are missing', () => {
+    expect(pageNumberFor(1, undefined)).toBeNull();
+    expect(pageNumberFor(1, pn({ enabled: false }))).toBeNull();
+  });
+
+  it('numbers every page from 1 by default', () => {
+    expect([1, 2, 3].map(p => pageNumberFor(p, pn()))).toEqual([1, 2, 3]);
+  });
+
+  it('skips pages before start_page and restarts the count at 1', () => {
+    const settings = pn({ start_page: 3 });
+    expect([1, 2, 3, 4].map(p => pageNumberFor(p, settings))).toEqual([null, null, 1, 2]);
+  });
+
+  it('blanks only physical page 1 when different_first_page is set', () => {
+    const settings = pn({ different_first_page: true });
+    expect([1, 2, 3].map(p => pageNumberFor(p, settings))).toEqual([null, 2, 3]);
+  });
+
+  it('combines start_page with different_first_page', () => {
+    const settings = pn({ start_page: 2, different_first_page: true });
+    expect([1, 2, 3].map(p => pageNumberFor(p, settings))).toEqual([null, 1, 2]);
   });
 });

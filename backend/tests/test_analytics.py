@@ -274,3 +274,78 @@ def test_pdf_export_renders_without_error():
     payload = prosemirror_to_pdf("My <Title>", _rich_content())
     assert payload[:4] == b"%PDF"
     assert len(payload) > 1000
+
+
+def test_docx_export_with_page_numbers_header():
+    import io as _io
+    import zipfile
+
+    from app.utils.exporters import prosemirror_to_docx
+
+    pn = {"enabled": True, "position": "header", "alignment": "center", "format": "numeric", "different_first_page": False}
+    payload = prosemirror_to_docx("Title", _rich_content(), pn)
+    with zipfile.ZipFile(_io.BytesIO(payload)) as zf:
+        header_xml = zf.read("word/header1.xml").decode("utf-8")
+    assert "PAGE" in header_xml
+
+
+def test_docx_export_with_page_numbers_footer_different_first():
+    import io as _io
+    import zipfile
+
+    from app.utils.exporters import prosemirror_to_docx
+
+    pn = {"enabled": True, "position": "footer", "alignment": "right", "format": "roman", "different_first_page": True}
+    payload = prosemirror_to_docx("Title", _rich_content(), pn)
+    with zipfile.ZipFile(_io.BytesIO(payload)) as zf:
+        footers = {
+            name: zf.read(name).decode("utf-8")
+            for name in zf.namelist()
+            if name.startswith("word/footer")
+        }
+        document_xml = zf.read("word/document.xml").decode("utf-8")
+    # Two footer parts exist: the empty first-page footer and the numbered
+    # regular footer used on pages 2+.
+    assert len(footers) == 2
+    assert any("PAGE" in xml and "ROMAN" in xml for xml in footers.values())
+    assert any("PAGE" not in xml for xml in footers.values())
+    # differentFirstPage flag must be set on the section properties
+    assert "titlePg" in document_xml
+
+
+def test_docx_export_without_page_numbers_has_no_header_field():
+    import io as _io
+    import zipfile
+
+    from app.utils.exporters import prosemirror_to_docx
+
+    pn = {"enabled": False, "position": "header", "alignment": "center", "format": "numeric", "different_first_page": False}
+    payload = prosemirror_to_docx("Title", _rich_content(), pn)
+    with zipfile.ZipFile(_io.BytesIO(payload)) as zf:
+        header_names = [n for n in zf.namelist() if n.startswith("word/header")]
+    assert header_names == []
+
+
+def test_pdf_export_with_page_numbers_renders():
+    from app.utils.exporters import prosemirror_to_pdf
+
+    pn = {"enabled": True, "position": "footer", "alignment": "center", "format": "dashed", "different_first_page": False}
+    payload = prosemirror_to_pdf("Title", _rich_content(), pn)
+    assert payload[:4] == b"%PDF"
+    assert len(payload) > 1000
+
+
+def test_pdf_export_with_different_first_page_renders():
+    from app.utils.exporters import prosemirror_to_pdf
+
+    pn = {"enabled": True, "position": "header", "alignment": "left", "format": "prefixed", "different_first_page": True}
+    payload = prosemirror_to_pdf("Title", _rich_content(), pn)
+    assert payload[:4] == b"%PDF"
+
+
+def test_pdf_export_with_start_page_renders():
+    from app.utils.exporters import prosemirror_to_pdf
+
+    pn = {"enabled": True, "position": "footer", "alignment": "center", "format": "numeric", "different_first_page": False, "start_page": 2}
+    payload = prosemirror_to_pdf("Title", _rich_content(), pn)
+    assert payload[:4] == b"%PDF"

@@ -53,7 +53,7 @@ async def create_version(
         word_count=document.word_count,
         label=payload.label,
         document_revision=document.revision,
-        author_name=current_user.name,
+        author_name=current_user.name or current_user.email,
     )
     await connection_manager.broadcast_version_created(
         document_id, version.id, version.label, current_user.uid
@@ -101,9 +101,9 @@ async def restore_version(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> DocumentOut:
     require_editor(document_id, current_user)
-    document = version_repository.restore(document_id, version_id, current_user.uid, payload.base_revision, current_user.name)
+    document = version_repository.restore(document_id, version_id, current_user.uid, payload.base_revision, current_user.name or current_user.email)
     await connection_manager.broadcast_document_update(
-        document_id, document.revision, current_user.uid, current_user.name
+        document_id, document.revision, current_user.uid, current_user.name or current_user.email
     )
     return DocumentOut(**document.model_dump())
 

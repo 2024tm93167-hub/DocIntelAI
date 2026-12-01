@@ -9,7 +9,7 @@ from app.firebase.admin import get_firestore
 from app.utils.content import prosemirror_to_text
 from app.utils.exceptions import ConflictError
 
-from app.models.document import EMPTY_DOCUMENT_CONTENT, DocumentModel
+from app.models.document import EMPTY_DOCUMENT_CONTENT, DocumentModel, PageNumbering
 from app.repositories.base import documents_collection, utcnow, versions_collection
 
 # Automatic checkpoints are created at most once per interval of editing time.
@@ -55,6 +55,15 @@ def _checkpoint_payload(document: DocumentModel, actor_id: str, created_at: date
 
 
 def _to_model(doc_id: str, data: dict[str, Any]) -> DocumentModel:
+    pn_data = data.get("pageNumbering") or {}
+    page_numbering = PageNumbering(
+        enabled=pn_data.get("enabled", False),
+        position=pn_data.get("position", "header"),
+        alignment=pn_data.get("alignment", "center"),
+        format=pn_data.get("format", "numeric"),
+        different_first_page=pn_data.get("different_first_page", False),
+        start_page=pn_data.get("start_page", 1),
+    )
     return DocumentModel(
         id=doc_id,
         owner_id=data.get("ownerId", ""),
@@ -66,6 +75,7 @@ def _to_model(doc_id: str, data: dict[str, Any]) -> DocumentModel:
         created_at=data.get("createdAt"),
         updated_at=data.get("updatedAt"),
         last_checkpoint_at=data.get("lastCheckpointAt"),
+        page_numbering=page_numbering,
     )
 
 
@@ -81,6 +91,14 @@ class DocumentRepository:
             "updatedBy": owner_id,
             "createdAt": now,
             "updatedAt": now,
+            "pageNumbering": {
+                "enabled": False,
+                "position": "header",
+                "alignment": "center",
+                "format": "numeric",
+                "different_first_page": False,
+                "start_page": 1,
+            },
         }
         doc_ref = documents_collection().document()
         doc_ref.set(payload)
@@ -106,6 +124,7 @@ class DocumentRepository:
         title: str | None = None,
         content: dict[str, Any] | None = None,
         word_count: int | None = None,
+        page_numbering: PageNumbering | None = None,
     ) -> DocumentModel | None:
         doc_ref = documents_collection().document(document_id)
 
@@ -122,7 +141,19 @@ class DocumentRepository:
             # revision or create spurious history entries.
             title_changed = title is not None and title != data.get("title")
             content_changed = content is not None and content != data.get("content")
-            if not title_changed and not content_changed:
+            new_pn = None
+            pn_changed = False
+            if page_numbering is not None:
+                new_pn = {
+                    "enabled": page_numbering.enabled,
+                    "position": page_numbering.position,
+                    "alignment": page_numbering.alignment,
+                    "format": page_numbering.format,
+                    "different_first_page": page_numbering.different_first_page,
+                    "start_page": page_numbering.start_page,
+                }
+                pn_changed = new_pn != (data.get("pageNumbering") or {})
+            if not title_changed and not content_changed and not pn_changed:
                 return _to_model(document_id, data)
             now = utcnow()
             pre_edit = _to_model(document_id, data)
@@ -134,6 +165,8 @@ class DocumentRepository:
             if content is not None:
                 updates["content"] = content
                 updates["wordCount"] = len(prosemirror_to_text(content).split())
+            if pn_changed and new_pn is not None:
+                updates["pageNumbering"] = new_pn
             # Preserve the pre-edit document as an automatic checkpoint when one
             # is due. The checkpoint is written before the document update so a
             # failed checkpoint write prevents the update and cannot leave an

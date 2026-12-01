@@ -59,11 +59,12 @@ async def update_document(
         title=payload.title,
         content=payload.content,
         word_count=payload.word_count,
+        page_numbering=payload.page_numbering,
     )
     if updated is None:
         raise NotFoundError("Document not found")
     await connection_manager.broadcast_document_update(
-        document_id, updated.revision, current_user.uid, current_user.name
+        document_id, updated.revision, current_user.uid, current_user.name or current_user.email
     )
     return DocumentOut(**updated.model_dump())
 

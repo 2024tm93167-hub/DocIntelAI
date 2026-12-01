@@ -78,16 +78,19 @@
         <span class="avatar">{{ initials() }}</span>
         @if (!collapsed() || mobileOpen()) {
           <span class="account-info">
-            <span class="account-name">{{ user()?.name ?? 'Account' }}</span>
-            <span class="account-email">{{ user()?.email }}</span>
+            <span class="account-name">{{ isGuest() ? 'Guest' : (user()?.name ?? 'Account') }}</span>
+            <span class="account-email">{{ isGuest() ? 'Temporary session' : user()?.email }}</span>
           </span>
         }
       </button>
       <mat-menu #userMenu="matMenu">
         <div class="menu-user-info">
-          <strong>{{ user()?.name ?? 'Account' }}</strong>
-          <span>{{ user()?.email }}</span>
+          <strong>{{ isGuest() ? 'Guest' : (user()?.name ?? 'Account') }}</strong>
+          <span>{{ isGuest() ? 'Temporary session' : user()?.email }}</span>
         </div>
+        @if (isGuest()) {
+          <button mat-menu-item (click)="goRegister()"><mat-icon>person_add</mat-icon><span>Create account</span></button>
+        }
         <button mat-menu-item (click)="toggleMetrics()"><mat-icon>analytics</mat-icon>{{ metricsEnabled() ? 'Stop research metrics' : 'Start research metrics' }}</button>
         <button mat-menu-item (click)="exportMetrics()"><mat-icon>download</mat-icon>Export research metrics</button>
         <button mat-menu-item (click)="logout()">
@@ -99,6 +102,13 @@
   </aside>
 
   <main class="shell-content">
+    @if (isGuest()) {
+      <div class="guest-banner">
+        <mat-icon>person_outline</mat-icon>
+        <span class="guest-banner-text">Guest mode — create an account to keep your documents permanently.</span>
+        <button mat-stroked-button class="guest-banner-action" (click)="goRegister()">Save my work</button>
+      </div>
+    }
     <button class="mobile-menu-btn" (click)="toggleMobile()" aria-label="Toggle menu">
       <mat-icon>menu</mat-icon>
     </button>

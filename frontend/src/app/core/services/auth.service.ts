@@ -1,8 +1,11 @@
 import { Injectable, computed, signal } from '@angular/core';
 import {
+  EmailAuthProvider,
   User,
   createUserWithEmailAndPassword,
+  linkWithCredential,
   onAuthStateChanged,
+  signInAnonymously,
   signInWithEmailAndPassword,
   signOut,
   updateProfile,
@@ -28,6 +31,7 @@ export class AuthService {
 
   readonly currentUser = this.currentUserSignal.asReadonly();
   readonly isAuthenticated = computed(() => this.currentUserSignal() !== null);
+  readonly isAnonymous = computed(() => this.currentUserSignal()?.isAnonymous ?? false);
 
   constructor() {
     let firstEmission = true;
@@ -49,6 +53,27 @@ export class AuthService {
 
   async login(email: string, password: string): Promise<void> {
     await signInWithEmailAndPassword(this.auth, email, password);
+  }
+
+  /** Signs in without credentials so guests can use the app; docs stay under the anonymous UID. */
+  async continueAsGuest(): Promise<void> {
+    await signInAnonymously(this.auth);
+  }
+
+  /**
+   * Upgrades an anonymous guest to a permanent email/password account while
+   * keeping the same UID, so all guest documents remain accessible.
+   */
+  async linkAccount(name: string, email: string, password: string): Promise<void> {
+    const user = this.auth.currentUser;
+    if (!user) {
+      throw new Error('No signed-in user');
+    }
+    const credential = EmailAuthProvider.credential(email, password);
+    await linkWithCredential(user, credential);
+    if (name) {
+      await updateProfile(user, { displayName: name });
+    }
   }
 
   async logout(): Promise<void> {

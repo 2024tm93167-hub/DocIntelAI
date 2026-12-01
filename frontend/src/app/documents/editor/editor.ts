@@ -56,6 +56,7 @@ import { AuthService } from '../../core/services/auth.service';
 import { MetricsCollector } from '../../core/services/metrics-collector.service';
 import { AnalyticsService } from '../../core/services/analytics.service';
 import { DocumentAutosaveService } from '../../core/services/document-autosave.service';
+import { ChatService } from '../../core/services/chat.service';
 import { ConfirmDialog } from '../../shared/confirm-dialog/confirm-dialog';
 import { VersionSummary } from '../../core/models/version.model';
 import { AiMode, AI_TONES } from '../../core/models/ai.model';
@@ -63,6 +64,7 @@ import { DocumentStats, ExportFormat, ReadabilityResult } from '../../core/model
 import { SaveVersionDialog } from '../save-version-dialog/save-version-dialog';
 import { ShareDialog } from '../share-dialog/share-dialog';
 import { DiffViewer } from '../../shared/diff-viewer/diff-viewer';
+import { ChatPanelComponent } from './chat-panel.component';
 
 interface ToolbarState {
   bold: boolean;
@@ -86,6 +88,7 @@ interface ToolbarState {
 
 @Component({
   selector: 'app-editor',
+  standalone: true,
   providers: [DocumentAutosaveService],
   imports: [
     MatButtonModule,
@@ -100,9 +103,10 @@ interface ToolbarState {
     TitleCasePipe,
     VersionHistory,
     SuggestionList,
+    ChatPanelComponent,
   ],
   templateUrl: './editor.html',
-  styleUrl: './editor.scss',
+  styleUrls: ['./editor.scss', './editor-ai.scss'],
 })
 export class Editor implements OnInit, OnDestroy {
   private readonly route = inject(ActivatedRoute);
@@ -129,6 +133,7 @@ export class Editor implements OnInit, OnDestroy {
   readonly composerInputRef = viewChild<ElementRef<HTMLTextAreaElement>>('composerInput');
 
   readonly autosave = inject(DocumentAutosaveService);
+  readonly chatService = inject(ChatService);
   readonly document = this.autosave.document;
   readonly loading = signal(true);
   readonly loadError = signal<string | null>(null);
@@ -146,6 +151,29 @@ export class Editor implements OnInit, OnDestroy {
   readonly analyzing = signal(false);
   readonly applyingSuggestion = signal(false);
   readonly editingLocked = computed(() => this.restoringVersion() || this.applyingSuggestion());
+
+  private readonly pageNumberingOverride = signal<import('../../core/models/document.model').PageNumbering | null>(null);
+  /** Pending page-number choices from an AI directive — shown as a picker
+   * card in the AI panel until the user applies or discards them. */
+  readonly pageNumberDraft = signal<import('../../core/models/document.model').PageNumbering | null>(null);
+  readonly pageNumbers = computed<import('../../core/models/document.model').PageNumbering>(() => {
+    const pn = this.pageNumberingOverride() ?? this.document()?.page_numbering;
+    if (!pn) return { enabled: false, position: 'header', alignment: 'center', format: 'numeric', different_first_page: false, start_page: 1 };
+    return {
+      enabled: pn.enabled,
+      position: pn.position as 'header' | 'footer',
+      alignment: pn.alignment as 'left' | 'center' | 'right',
+      format: pn.format as 'numeric' | 'roman' | 'dashed' | 'prefixed',
+      different_first_page: pn.different_first_page,
+      start_page: pn.start_page ?? 1,
+    };
+  });
+  readonly pageNumbersEnabled = computed(() => this.pageNumbers().enabled);
+  readonly pageNumberChoices = computed(() => Array.from({ length: Math.max(1, this.pageCount()) }, (_, i) => i + 1));
+  readonly chatSession = signal<import('../../core/models/chat.model').ChatSession | null>(null);
+  readonly chatMessages = signal<import('../../core/models/chat.model').ChatMessage[]>([]);
+  readonly chatLoading = signal(false);
+  readonly chatHasOlder = signal(false);
   private analysisSubscription: Subscription | null = null;
   private titleSubscription: Subscription | null = null;
   private titleTarget: { document: TiptapEditor['state']['doc']; title: string } | null = null;
@@ -193,7 +221,7 @@ export class Editor implements OnInit, OnDestroy {
   readonly shareError = signal<string | null>(null);
 
   readonly sidePanelOpen = signal(window.innerWidth > 1100);
-  readonly sidePanelTab = signal<'versions' | 'ai' | 'suggestions' | 'stats'>('ai');
+  readonly sidePanelTab = signal<'versions' | 'ai' | 'chat' | 'suggestions' | 'stats'>('ai');
   private readonly viewportWidth = signal(window.innerWidth);
   readonly panelMaxWidth = computed(() => Math.min(360, Math.max(260, this.viewportWidth() - 480)));
   readonly sidePanelWidth = signal(this.readPanelWidth());
@@ -279,6 +307,11 @@ export class Editor implements OnInit, OnDestroy {
 
   private editor: TiptapEditor | null = null;
   private editorReady = false;
+  private lastRemoteUpdateKey: string | null = null;
+  private pendingRemoteUpdate: { docId: string; key: string } | null = null;
+  /** Shown when a collaborator's save is waiting on local edits to finish —
+   * gives the user a manual reload path instead of a bare toast. */
+  readonly remoteUpdateNotice = signal<{ who: string; revision: number } | null>(null);
   private loadSubscription: Subscription | null = null;
   private hasPendingContent = false;
 
@@ -310,9 +343,212 @@ export class Editor implements OnInit, OnDestroy {
       });
     });
 
+    // Clear the optimistic page-number override once the saved document
+    // reflects it (or whenever document content is replaced externally).
+    effect(() => {
+      this.document();
+      this.pageNumberingOverride.set(null);
+      this.pageNumberDraft.set(null);
+    });
+
+    // Re-measure pagination when page-number settings change so the preview
+    // picks up the new configuration without a document edit.
+    effect(() => {
+      this.pageNumbers();
+      const ed = this.editor;
+      if (!ed || !this.editorReady) return;
+      requestAnimationFrame(() => {
+        const storage = ed.storage as { pageBreaks?: { refresh?: () => void } };
+        storage.pageBreaks?.refresh?.();
+      });
+    });
+
     this.titleControl.valueChanges
       .pipe(distinctUntilChanged(), takeUntilDestroyed(this.destroyRef))
       .subscribe(() => this.scheduleSave());
+
+    // Load or create chat session when document loads
+    effect(() => {
+      const doc = this.document();
+      if (doc?.id) {
+        this.loadChatSession(doc.id);
+      }
+    });
+
+    // Auto-reload when another user saves, but only once local edits are
+    // safely persisted — reloading mid-edit would discard the unsaved draft.
+    effect(() => {
+      const update = this.wsService.lastUpdate();
+      const myUid = this.currentUserId();
+      const hasUnsaved = this.autosave.hasUnsavedChanges();
+      const docId = this.document()?.id;
+      console.debug('Auto-reload check:', { update, myUid, hasUnsaved });
+      if (!docId) return;
+
+      // A remote revision deferred while local edits were unsaved — apply it
+      // as soon as the draft finishes saving (status back to 'saved'). Without
+      // this the reload is silently dropped and the user must refresh manually.
+      const pending = this.pendingRemoteUpdate;
+      if (pending && pending.docId === docId && !hasUnsaved) {
+        this.pendingRemoteUpdate = null;
+        this.remoteUpdateNotice.set(null);
+        console.debug('Auto-reloading document after local save:', docId);
+        this.loadDocument(docId);
+        return;
+      }
+      if (pending && pending.docId !== docId) this.pendingRemoteUpdate = null;
+
+      if (!update || update.updated_by === myUid) return;
+      const key = `${docId}:${update.revision}`;
+      if (key === this.lastRemoteUpdateKey) return;
+      this.lastRemoteUpdateKey = key;
+      const who = update.updated_by_name || 'A collaborator';
+      if (hasUnsaved) {
+        this.pendingRemoteUpdate = { docId, key };
+        this.remoteUpdateNotice.set({ who, revision: update.revision });
+        this.notifications.info(`${who} updated the document — it will reload once your changes finish saving.`);
+        return;
+      }
+      this.remoteUpdateNotice.set(null);
+      console.debug('Auto-reloading document:', docId);
+      this.loadDocument(docId);
+      this.notifications.info(`${who} updated the document.`);
+    });
+  }
+
+  loadChatSession(documentId: string): void {
+    this.chatService.getOrCreateSession(documentId).subscribe(session => {
+      this.chatSession.set(session);
+      this.loadChatMessages(session.id);
+    });
+  }
+
+  loadChatMessages(sessionId: string, before?: Date): void {
+    this.chatLoading.set(true);
+    this.chatService.getMessages(this.document()?.id ?? '', sessionId, 50, before).subscribe({
+      next: msgs => {
+        this.chatMessages.update(existing => before ? [...msgs, ...existing] : msgs);
+        this.chatHasOlder.set(msgs.length === 50);
+      },
+      complete: () => this.chatLoading.set(false),
+    });
+  }
+
+  sendChatMessage(text: string): void {
+    const session = this.chatSession();
+    if (!session || !text.trim()) return;
+    this.chatLoading.set(true);
+    const userMsg: import('../../core/models/chat.model').ChatMessage = {
+      id: 'temp-' + Date.now(),
+      role: 'user',
+      content: text,
+      timestamp: new Date(),
+    };
+    this.chatMessages.update(msgs => [...msgs, userMsg]);
+
+    // Get chat history for context (excluding the temp message we're adding)
+    const history = this.chatMessages().filter(m => !m.id.startsWith('temp-'));
+    const contextMessages = history.map(m => ({ role: m.role, content: m.content }));
+
+    // Call AI provider with context
+    const doc = this.document();
+    const prompt = this.buildChatPrompt(text, contextMessages, doc?.title ?? '', doc?.content ?? null);
+
+    this.aiService.generate(prompt).subscribe({
+      next: aiResponse => {
+        const assistantContent = aiResponse.output || 'No response generated.';
+        const assistantMsg: import('../../core/models/chat.model').ChatMessage = {
+          id: 'resp-' + Date.now(),
+          role: 'assistant',
+          content: assistantContent,
+          timestamp: new Date(),
+        };
+        this.chatMessages.update(msgs => [...msgs, assistantMsg]);
+
+        // Persist both user and assistant messages to Firestore
+        this.chatService.sendMessage(this.document()?.id ?? '', session.id, text, { action: 'chat' }).subscribe({
+          next: persistedUserMsg => {
+            this.chatMessages.update(msgs => msgs.map(m => m.id === userMsg.id ? persistedUserMsg : m));
+            this.chatService.sendAssistantMessage(this.document()?.id ?? '', session.id, assistantContent, { action: 'chat' }).subscribe({
+              next: persistedAssistantMsg => {
+                this.chatMessages.update(msgs => msgs.map(m => m.id === assistantMsg.id ? persistedAssistantMsg : m));
+                this.chatLoading.set(false);
+              },
+              error: () => this.chatLoading.set(false),
+            });
+          },
+          error: () => this.chatLoading.set(false),
+        });
+      },
+      error: () => {
+        this.chatLoading.set(false);
+        this.chatMessages.update(msgs => msgs.filter(m => m.id !== userMsg.id));
+      },
+    });
+  }
+
+  private buildChatPrompt(
+    userMessage: string,
+    history: { role: string; content: string }[],
+    documentTitle: string,
+    documentContent: unknown | null,
+  ): string {
+    let prompt = `You are a helpful writing assistant working with the user's document "${documentTitle}".\n\n`;
+
+    // Add document context if available
+    if (documentContent) {
+      const textContent = this.extractTextFromDoc(documentContent);
+      if (textContent) {
+        prompt += `Document content:\n${textContent}\n\n`;
+      }
+    }
+
+    // Add conversation history
+    if (history.length > 0) {
+      prompt += 'Conversation history:\n';
+      history.forEach(msg => {
+        prompt += `${msg.role === 'user' ? 'User' : 'Assistant'}: ${msg.content}\n`;
+      });
+      prompt += '\n';
+    }
+
+    prompt += `User: ${userMessage}\n\nAssistant:`;
+    return prompt;
+  }
+
+  private extractTextFromDoc(content: unknown): string {
+    if (!content || typeof content !== 'object') return '';
+    const doc = content as { content?: unknown[] };
+    if (!doc.content || !Array.isArray(doc.content)) return '';
+
+    const extractText = (node: unknown): string => {
+      if (!node || typeof node !== 'object') return '';
+      const n = node as { type?: string; text?: string; content?: unknown[] };
+      if (n.type === 'text' && n.text) return n.text;
+      if (n.content && Array.isArray(n.content)) {
+        return n.content.map(extractText).join(' ');
+      }
+      return '';
+    };
+
+    return doc.content.map(extractText).join(' ').trim();
+  }
+
+  loadOlderChatMessages(): void {
+    const session = this.chatSession();
+    const first = this.chatMessages()[0];
+    if (session && first) {
+      this.loadChatMessages(session.id, first.timestamp);
+    }
+  }
+
+  deleteChatSession(): void {
+    const session = this.chatSession();
+    if (!session) return;
+    this.chatService.deleteSession(this.document()?.id ?? '', session.id).subscribe(() => {
+      this.chatSession.set(null);
+      this.chatMessages.set([]);
+    });
   }
 
   ngOnInit(): void {
@@ -450,8 +686,11 @@ export class Editor implements OnInit, OnDestroy {
   }
 
   private connectPresence(documentId: string): void {
-    this.authService.getIdToken().then((token) => {
-      if (token) this.wsService.connect(documentId, token);
+    // Wait for Firebase's initial auth emission so getIdToken() can't return
+    // null, and pass a provider so reconnects fetch a fresh ID token instead
+    // of reusing one that may have expired while the socket was down.
+    void this.authService.ready.then(() => {
+      this.wsService.connect(documentId, () => this.authService.getIdToken());
     });
   }
 
@@ -502,6 +741,7 @@ export class Editor implements OnInit, OnDestroy {
         RemoteCursors.configure({ cursors: {} }),
         PageBreaks.configure({
           onPageCount: (count: number) => this.zone.run(() => this.pageCount.set(count)),
+          pageNumbers: () => this.pageNumbers(),
         }),
       ],
       content: { type: 'doc', content: [{ type: 'paragraph' }] },
@@ -597,7 +837,11 @@ export class Editor implements OnInit, OnDestroy {
 
   private scheduleSave(): void {
     if (!this.editorReady || this.loadError() || !this.editor) return;
-    this.autosave.queue({ title: this.titleControl.value.trim(), content: this.editor.getJSON() });
+    this.autosave.queue({
+      title: this.titleControl.value.trim(),
+      content: this.editor.getJSON(),
+      page_numbering: this.pageNumbers(),
+    });
   }
 
   @HostListener('window:beforeunload', ['$event'])
@@ -867,8 +1111,8 @@ export class Editor implements OnInit, OnDestroy {
     void this.router.navigate(['/dashboard']);
   }
 
-  // Side panel (versions / AI / stats)
-  openSidePanel(tab: 'versions' | 'ai' | 'suggestions' | 'stats'): void {
+  // Side panel (versions / AI / chat / stats)
+  openSidePanel(tab: 'versions' | 'ai' | 'chat' | 'suggestions' | 'stats'): void {
     this.sidePanelTab.set(tab);
     this.sidePanelOpen.set(true);
     if (tab === 'stats') this.loadDocumentStats();
@@ -880,7 +1124,7 @@ export class Editor implements OnInit, OnDestroy {
     this.sidePanelOpen.set(false);
   }
 
-  toggleSidePanel(tab: 'versions' | 'ai' | 'suggestions' | 'stats'): void {
+  toggleSidePanel(tab: 'versions' | 'ai' | 'chat' | 'suggestions' | 'stats'): void {
     this.sidePanelTab.update((current) => {
       if (current === tab && this.sidePanelOpen()) {
         this.sidePanelOpen.set(false);
@@ -891,6 +1135,12 @@ export class Editor implements OnInit, OnDestroy {
         this.loadDocumentStats();
       } else if (tab === 'suggestions') {
         this.loadSuggestions();
+      } else if (tab === 'chat' && !this.chatSession()) {
+        const doc = this.document();
+        if (doc) this.loadChatSession(doc.id);
+      } else if (tab === 'chat' && this.chatSession()) {
+        // Reload messages when switching to chat tab
+        this.loadChatMessages(this.chatSession()!.id);
       }
       return tab;
     });
@@ -1256,6 +1506,39 @@ export class Editor implements OnInit, OnDestroy {
     });
   }
 
+  // Page number settings
+  setPageNumbers(enabled: boolean): void {
+    this.updatePageNumbering({ ...this.pageNumbers(), enabled });
+  }
+
+  setPageNumberPosition(position: 'header' | 'footer'): void {
+    this.updatePageNumbering({ ...this.pageNumbers(), enabled: true, position });
+  }
+
+  setPageNumberAlignment(alignment: 'left' | 'center' | 'right'): void {
+    this.updatePageNumbering({ ...this.pageNumbers(), enabled: true, alignment });
+  }
+
+  setPageNumberFormat(format: 'numeric' | 'roman' | 'dashed' | 'prefixed'): void {
+    this.updatePageNumbering({ ...this.pageNumbers(), enabled: true, format });
+  }
+
+  toggleDifferentFirstPage(): void {
+    const current = this.pageNumbers();
+    this.updatePageNumbering({ ...current, enabled: true, different_first_page: !current.different_first_page });
+  }
+
+  setPageNumberStart(page: number): void {
+    this.updatePageNumbering({ ...this.pageNumbers(), enabled: true, start_page: page });
+  }
+
+  private updatePageNumbering(settings: import('../../core/models/document.model').PageNumbering): void {
+    // Route through the serialized autosave queue so the change cannot race
+    // pending content edits or bypass revision conflict handling.
+    this.pageNumberingOverride.set(settings);
+    this.scheduleSave();
+  }
+
   // AI assistant
   setAiMode(mode: AiMode): void {
     this.aiStreamSub?.unsubscribe();
@@ -1273,7 +1556,17 @@ export class Editor implements OnInit, OnDestroy {
     const content = from !== to
       ? this.editor.state.doc.slice(from, to).content.toJSON()
       : this.editor.getJSON().content;
-    return docToMarkdown(content ?? []).trim();
+    const markdown = docToMarkdown(content ?? []).trim();
+    // If docToMarkdown returns empty but there's content, fall back to plain text
+    // This preserves Markdown when it works, but doesn't block the AI when it fails
+    if (!markdown && this.editor) {
+      const plain = from !== to ? this.editor.state.doc.textBetween(from, to, ' ') : this.editor.getText();
+      if (plain.trim()) {
+        console.debug('docToMarkdown returned empty, using plain text fallback');
+        return plain.trim();
+      }
+    }
+    return markdown;
   }
 
   /** Returns the text immediately before and after the current selection, trimmed. */
@@ -1306,12 +1599,18 @@ export class Editor implements OnInit, OnDestroy {
 
   runQuickAction(mode: AiMode): void {
     if (this.aiLoading() || this.editingLocked()) return;
-    this.setAiMode(mode);
-    this.openSidePanel('ai');
     const typed = this.aiInstruction.value.trim();
-    if ((mode === 'generate' || mode === 'outline') && typed) {
+    // Text-transform actions need document text. On an empty document a typed
+    // instruction is a generation request, not a rewrite — same fallback as
+    // runCustom() so the user's message is never rejected as "no input".
+    if (mode !== 'generate' && mode !== 'outline' && typed && !this.editor?.getText().trim()) {
+      this.aiPrompt.setValue(typed);
+      mode = 'generate';
+    } else if ((mode === 'generate' || mode === 'outline') && typed) {
       this.aiPrompt.setValue(typed);
     }
+    this.setAiMode(mode);
+    this.openSidePanel('ai');
     if (mode === 'generate' && !this.aiPrompt.value.trim()) {
       this.focusComposer();
       this.notifications.info('Describe what you want to write, then press Enter.');
@@ -1349,7 +1648,9 @@ export class Editor implements OnInit, OnDestroy {
     if (this.aiLoading() || this.editingLocked() || !this.editor) return;
     const mode = this.aiMode();
     let text = this.selectedOrFullText();
-    if (mode === 'generate' ? !this.aiPrompt.value.trim() : !text && !this.aiPrompt.value.trim()) {
+    const instruction = this.aiInstruction.value.trim();
+    // Accept text OR instruction (for custom/rewrite/tone/etc.). Generate needs aiPrompt.
+    if (mode === 'generate' ? !this.aiPrompt.value.trim() : !text && !instruction && !this.aiPrompt.value.trim()) {
       this.notifications.info('Write some text or enter a topic first.');
       return;
     }
@@ -1372,8 +1673,10 @@ export class Editor implements OnInit, OnDestroy {
     this.aiError.set(null);
     this.aiLoading.set(true);
     this.aiOutput.set('');
+    this.pageNumberDraft.set(null);
     this.titleOptions.set([]);
     const { before, after } = this.surroundingContext();
+    console.debug('AI request:', { mode, textLength: text.length, instruction: this.aiInstruction.value.trim(), prompt: this.aiPrompt.value.trim() });
     this.aiStreamSub = this.aiService.action({
       action: mode, text, document_title: this.titleControl.value, before, after,
       instruction: this.aiInstruction.value.trim(),
@@ -1381,9 +1684,87 @@ export class Editor implements OnInit, OnDestroy {
       max_words: mode === 'summarize' ? this.aiMaxWords.value : undefined,
       prompt: mode === 'generate' || mode === 'outline' ? this.aiPrompt.value.trim() : undefined,
     }).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
-      next: res => this.handleAiOutput(res.output, true),
-      error: () => this.handleAiError(),
+      next: res => {
+        const directive = res.page_numbering;
+        // "Remove page numbers" is unambiguous — apply immediately. Enable
+        // requests open the picker card so the user confirms placement and
+        // formatting before anything is persisted.
+        if (directive?.enabled === false) {
+          this.applyAiPageNumbering(directive);
+        } else if (directive) {
+          const draft = this.mergePageNumberDirective(directive);
+          if (draft) this.pageNumberDraft.set(draft);
+        }
+        if (!res.output.trim()) {
+          this.aiLoading.set(false);
+          this.aiOutput.set('');
+          this.aiTarget = null;
+          if (directive?.enabled === false) {
+            this.notifications.success('Page numbers removed.');
+          } else if (directive && this.pageNumberDraft()) {
+            this.notifications.info('Choose page number options below, then apply.');
+          } else {
+            this.handleAiError();
+          }
+          return;
+        }
+        this.handleAiOutput(res.output, true);
+      },
+      error: (err: unknown) => {
+        const detail = (err as { error?: { detail?: unknown } })?.error?.detail;
+        this.handleAiError(typeof detail === 'string' && detail ? detail : null);
+      },
     });
+  }
+
+  /** Merges partial page-numbering settings from an AI directive over the
+   * current settings. Returns null when the directive carries no usable fields. */
+  private mergePageNumberDirective(
+    directive: Partial<import('../../core/models/document.model').PageNumbering>,
+  ): import('../../core/models/document.model').PageNumbering | null {
+    const merged = { ...this.pageNumbers() } as Record<string, unknown>;
+    let applied = false;
+    for (const [key, value] of Object.entries(directive)) {
+      if (value === undefined || value === null) continue;
+      merged[key] = value;
+      applied = true;
+    }
+    if (!applied) return null;
+    // A formatting hint (position/format/…) implies the numbers should show.
+    const hasFormatting = ['position', 'alignment', 'format', 'different_first_page', 'start_page']
+      .some(k => (directive as Record<string, unknown>)[k] !== undefined
+        && (directive as Record<string, unknown>)[k] !== null);
+    if (directive.enabled === undefined && hasFormatting) merged['enabled'] = true;
+    return merged as unknown as import('../../core/models/document.model').PageNumbering;
+  }
+
+  /** Applies a page-number directive immediately (used for unambiguous
+   * requests like disabling) through the serialized autosave. */
+  private applyAiPageNumbering(
+    directive: Partial<import('../../core/models/document.model').PageNumbering>,
+  ): boolean {
+    const merged = this.mergePageNumberDirective(directive);
+    if (!merged) return false;
+    this.updatePageNumbering(merged);
+    return true;
+  }
+
+  updatePageNumberDraft(patch: Partial<import('../../core/models/document.model').PageNumbering>): void {
+    this.pageNumberDraft.update(draft => (draft ? { ...draft, ...patch } : draft));
+  }
+
+  applyPageNumberDraft(): void {
+    const draft = this.pageNumberDraft();
+    if (!draft) return;
+    this.updatePageNumbering(draft);
+    this.pageNumberDraft.set(null);
+    this.notifications.success('Page numbers updated.');
+  }
+
+  dismissPageNumberDraft(): void {
+    if (!this.pageNumberDraft()) return;
+    this.pageNumberDraft.set(null);
+    this.notifications.info('Page number changes discarded.');
   }
 
   suggestTitle(): void {
@@ -1464,11 +1845,13 @@ export class Editor implements OnInit, OnDestroy {
     }
   }
 
-  private handleAiError(): void {
+  private handleAiError(detail?: string | null): void {
     this.aiLoading.set(false);
     this.aiOutput.set('');
-    this.aiError.set('We could not generate a usable suggestion. Your document has not changed. Please try again.');
-    this.notifications.error('AI request failed. Please retry.');
+    this.aiError.set(detail
+      ? `AI request failed: ${detail}`
+      : 'We could not generate a usable suggestion. Your document has not changed. Please try again.');
+    this.notifications.error(detail ?? 'AI request failed. Please retry.');
   }
 
   applyAiOutput(): void {

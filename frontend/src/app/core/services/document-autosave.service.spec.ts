@@ -10,6 +10,7 @@ import { environment } from '../../../environments/environment';
 const document: Document = {
   id: 'doc-1', owner_id: 'owner', title: 'Original', revision: 0, updated_by: null,
   content: { type: 'doc', content: [] }, word_count: 0, created_at: null, updated_at: null,
+  page_numbering: { enabled: false, position: 'header', alignment: 'center', format: 'numeric', different_first_page: false, start_page: 1 },
 };
 const url = `${environment.apiBaseUrl}/documents/doc-1`;
 const draft = (title: string): DocumentDraft => ({ title, content: document.content });

@@ -5,6 +5,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.models.document import PageNumbering
+
 
 class DocumentCreate(BaseModel):
     title: str = Field(default="Untitled Document", max_length=200)
@@ -17,6 +19,7 @@ class DocumentUpdate(BaseModel):
     content: dict[str, Any] | None = None
     word_count: int | None = Field(default=None, ge=0)
     base_revision: int = Field(ge=0, strict=True)
+    page_numbering: PageNumbering | None = None
 
     @field_validator("content")
     @classmethod
@@ -71,3 +74,4 @@ class DocumentOut(DocumentSummary):
 
     owner_id: str
     content: dict[str, Any]
+    page_numbering: PageNumbering = Field(default_factory=PageNumbering)
